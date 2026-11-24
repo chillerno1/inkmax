@@ -1,0 +1,6 @@
+.zig-cache/
+zig-out/
+models/
+*.weights
+*.tmp
+.DS_Store
