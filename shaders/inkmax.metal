@@ -70,7 +70,8 @@
 //
 // 11. ink_logit_softcap         [0] raw_logits(bf16* [L, V]) [1] out_logits_f32(f32* [L, V]) [2] InkLogitParams
 //     ink_argmax_rows           [0] logits_f32(f32* [L, V]) [1] out_tokens(u32* [L]) [2] InkLogitParams
-//     ink_logit_softcap_argmax  [0] raw_logits(bf16* [L, V]) [1] out_tokens(u32* [L]) [2] InkLogitParams
+//     ink_logit_softcap_argmax  [0] raw_logits(bf16* [L, V]) [1] partials(uint2* [L, tiles]) [2] InkLogitParams
+//     ink_logit_argmax_final    [0] partials [1] out_tokens(u32* [L]) [2] tiles
 //
 // 12. DSpark Helper Kernels:
 //     ink_dspark_mix_rmsnorm, ink_rope_qk / ink_rope_inplace, ink_swiglu_bf16 / ink_swiglu_mul,
@@ -1356,6 +1357,32 @@ inline void qmm_multirow_sg(
     }
 }
 
+// Match the original Q8 pair of 32-activation partial sums and its shuffle.
+kernel void ink_q8_xsum(
+    const device bfloat* xq [[buffer(0)]],
+    const device bfloat* xk [[buffer(1)]],
+    const device bfloat* xv [[buffer(2)]],
+    device float* sums      [[buffer(3)]],
+    constant uint& groups   [[buffer(4)]],
+    uint3 gid               [[thread_position_in_grid]],
+    uint3 grid              [[threadgroups_per_grid]]
+) {
+    const uint g = gid.x >> 1;
+    if (g >= groups) return;
+    const device bfloat* x = gid.z == 0 ? xq : (gid.z == 1 ? xk : xv);
+    const uint i = gid.y * groups + g;
+    const device uint4* xp = (const device uint4*)(x + i * 64u + (gid.x & 1u) * 32u);
+    float4 s4 = float4(0.0f);
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j) {
+        const uint4 u = xp[j];
+        s4 += float4(as_type<bfloat4>(u.xy)) + float4(as_type<bfloat4>(u.zw));
+    }
+    const float half_sum = (s4.x + s4.y) + (s4.z + s4.w);
+    const float sum = half_sum + simd_shuffle_xor(half_sum, 1u);
+    if ((gid.x & 1u) == 0u) sums[gid.z * grid.y * groups + i] = sum;
+}
+
 kernel void ink_qmm(
     const device bfloat* x        [[buffer(0)]],
     const device void* w          [[buffer(1)]],
@@ -1363,6 +1390,7 @@ kernel void ink_qmm(
     const device void* biases     [[buffer(3)]],
     device bfloat* y              [[buffer(4)]],
     constant InkGemmParams& params[[buffer(5)]],
+    const device float* sums      [[buffer(6)]],
     uint3 tg_pos                  [[threadgroup_position_in_grid]],
     uint3 tgs_per_grid            [[threadgroups_per_grid]],
     uint3 tid_vec                 [[thread_position_in_threadgroup]],
@@ -1737,18 +1765,7 @@ kernel void ink_qmm(
                         pf_sc = 0.0f;
                         pf_bi = 0.0f;
                     }
-                    float xs_half = 0.0f;
-                    if (rn < BM && (m0 + rn) < M) {
-                        const device uint4* xp = (const device uint4*)(x + size_t(m0 + rn) * size_t(K) + k_step + rk);
-                        float4 s4 = float4(0.0f);
-                        #pragma unroll
-                        for (uint j = 0; j < 4u; ++j) {
-                            const uint4 u = xp[j];
-                            s4 += float4(as_type<bfloat4>(u.xy)) + float4(as_type<bfloat4>(u.zw));
-                        }
-                        xs_half = (s4.x + s4.y) + (s4.z + s4.w);
-                    }
-                    pf_xsum = xs_half + simd_shuffle_xor(xs_half, 1u);
+                    pf_xsum = rn < BM && m0 + rn < M ? sums[(m0 + rn) * sb_st + (k_step >> 6)] : 0.0f;
                 };
                 auto store_q8 = [&](uint buf_idx) {
                     threadgroup bfloat2* b_dst2 = (threadgroup bfloat2*)(Ws[buf_idx] + rn * BK + rk);
@@ -1939,6 +1956,7 @@ kernel void ink_qmm_qkv_nax(
     device bfloat* k_out                  [[buffer(13)]],
     device bfloat* v_out                  [[buffer(14)]],
     constant InkFusedQkvNaxParams& params [[buffer(15)]],
+    const device float* sums              [[buffer(16)]],
     uint3 tg_pos                          [[threadgroup_position_in_grid]],
     uint3 tgs_per_grid                    [[threadgroups_per_grid]],
     uint3 tid_vec                         [[thread_position_in_threadgroup]],
@@ -1953,6 +1971,7 @@ kernel void ink_qmm_qkv_nax(
     const device bfloat* sp = s_q;
     const device bfloat* bp = b_q;
     device bfloat* y_dst = q_out;
+    uint stream = 0u;
     uint w_row0 = 0u;
     uint w_lim = 0u;
     uint out_col0 = 0u;
@@ -1962,9 +1981,9 @@ kernel void ink_qmm_qkv_nax(
         if (tx < 48u) {
             x_src = xq; w_row0 = tx * 64u; w_lim = 3072u; y_dst = q_out; out_col0 = tx * 64u; out_stride = 6552u;
         } else if (tx < 64u) {
-            x_src = xk; w_row0 = tx * 64u; w_lim = 4096u; y_dst = k_out; out_col0 = (tx - 48u) * 64u; out_stride = 1024u;
+            x_src = xk; stream = 1u; w_row0 = tx * 64u; w_lim = 4096u; y_dst = k_out; out_col0 = (tx - 48u) * 64u; out_stride = 1024u;
         } else if (tx < 80u) {
-            x_src = xv; w_row0 = tx * 64u; w_lim = 5120u; y_dst = v_out; out_col0 = (tx - 64u) * 64u; out_stride = 1024u;
+            x_src = xv; stream = 2u; w_row0 = tx * 64u; w_lim = 5120u; y_dst = v_out; out_col0 = (tx - 64u) * 64u; out_stride = 1024u;
         } else if (tx < 135u) {
             x_src = xq; w_row0 = tx * 64u; w_lim = 8600u; y_dst = q_out; out_col0 = 3072u + (tx - 80u) * 64u; out_stride = 6552u;
         } else {
@@ -1974,9 +1993,9 @@ kernel void ink_qmm_qkv_nax(
         if (tx < 103u) {
             x_src = xq; wp = w_q; sp = s_q; bp = b_q; w_row0 = tx * 64u; w_lim = 6552u; y_dst = q_out; out_col0 = tx * 64u; out_stride = 6552u;
         } else if (tx < 120u) {
-            x_src = xk; wp = w_k; sp = s_k; bp = b_k; w_row0 = (tx - 103u) * 64u; w_lim = 1056u; y_dst = k_out; out_col0 = (tx - 103u) * 64u; out_stride = 1056u;
+            x_src = xk; stream = 1u; wp = w_k; sp = s_k; bp = b_k; w_row0 = (tx - 103u) * 64u; w_lim = 1056u; y_dst = k_out; out_col0 = (tx - 103u) * 64u; out_stride = 1056u;
         } else if (tx < 137u) {
-            x_src = xv; wp = w_v; sp = s_v; bp = b_v; w_row0 = (tx - 120u) * 64u; w_lim = 1056u; y_dst = v_out; out_col0 = (tx - 120u) * 64u; out_stride = 1056u;
+            x_src = xv; stream = 2u; wp = w_v; sp = s_v; bp = b_v; w_row0 = (tx - 120u) * 64u; w_lim = 1056u; y_dst = v_out; out_col0 = (tx - 120u) * 64u; out_stride = 1056u;
         } else {
             return;
         }
@@ -1987,6 +2006,7 @@ kernel void ink_qmm_qkv_nax(
     constexpr uint BK = 64u;
     constexpr uint w_st = K >> 2;  // 576
     constexpr uint sb_st = K >> 6; // 36
+    sums += stream * M * sb_st;
 
     const bool use_bm64 = (M >= 64u) && (tgs_per_grid.y == ((M + 63u) >> 6));
     const uint BM = use_bm64 ? 64u : 32u;
@@ -2031,18 +2051,7 @@ kernel void ink_qmm_qkv_nax(
             pf_sc = 0.0f;
             pf_bi = 0.0f;
         }
-        float xs_half = 0.0f;
-        if (rn < BM && (m0 + rn) < M) {
-            const device uint4* xp = (const device uint4*)(x_src + size_t(m0 + rn) * size_t(K) + k_step + rk);
-            float4 s4 = float4(0.0f);
-            #pragma unroll
-            for (uint j = 0; j < 4u; ++j) {
-                const uint4 u = xp[j];
-                s4 += float4(as_type<bfloat4>(u.xy)) + float4(as_type<bfloat4>(u.zw));
-            }
-            xs_half = (s4.x + s4.y) + (s4.z + s4.w);
-        }
-        pf_xsum = xs_half + simd_shuffle_xor(xs_half, 1u);
+        pf_xsum = rn < BM && m0 + rn < M ? sums[(m0 + rn) * sb_st + (k_step >> 6)] : 0.0f;
     };
     auto store_q8 = [&](uint buf_idx) {
         threadgroup bfloat2* b_dst2 = (threadgroup bfloat2*)(Ws[buf_idx] + rn * BK + rk);
@@ -3485,8 +3494,30 @@ kernel void ink_relattn_nax_bf16(
     }
 }
 
-// 9C. Metal 4 NAX Flash Banded Prefill Attention for Q8/Q4 KV (8 KiB KVs SRAM reused for K then V)
-//     Grid: ((L+63)/64, 24, 1), TG: (128, 1, 1) -> BQ=64, BK=32, D=128, 2-loop global split!
+kernel void ink_kv_unpack_bf16(
+    const device void* k_cache       [[buffer(4)]],
+    const device void* v_cache       [[buffer(5)]],
+    const device bfloat* scales      [[buffer(6)]],
+    constant InkAttnParams& params   [[buffer(8)]],
+    device bfloat4* staged_k         [[buffer(9)]],
+    device bfloat4* staged_v         [[buffer(10)]],
+    constant uint& first_key         [[buffer(11)]],
+    uint offset                      [[threadgroup_position_in_grid]],
+    uint head                        [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]]
+) {
+    const uint key = first_key + offset;
+    const uint slot = params.is_sliding ? key % params.kv_cap : key;
+    const uint i = (slot * 8u + head) * 32u + lane;
+    if (key >= params.total_seq) {
+        staged_k[i] = staged_v[i] = bfloat4(0);
+        return;
+    }
+    staged_k[i] = bfloat4(read_kv_head_128(lane, slot, head, false, params.kv_mode, k_cache, scales));
+    staged_v[i] = bfloat4(read_kv_head_128(lane, slot, head, true, params.kv_mode, v_cache, scales));
+}
+
+// Full attention beyond the staging capacity unpacks both operands per tile.
 kernel void ink_relattn_nax_qkv(
     const device bfloat* q             [[buffer(0)]],
     const device bfloat* r             [[buffer(1)]],
@@ -3516,12 +3547,13 @@ kernel void ink_relattn_nax_qkv(
     const bool sg_act = (q_sg < L);
     const bool q_full = (q_sg + 16 <= L);
 
-    threadgroup bfloat KVs[32 * 128]; // 8 KiB reused for K then V!
+    threadgroup bfloat Ks[32 * 128], Vs[32 * 128];
 
     using dt_bf = metal::tensor<device bfloat, dextents<int, 2>, tensor_inline>;
     using tt_bf = metal::tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>;
     dt_bf tQ(const_cast<device bfloat*>(q + size_t(h) * 128ul), dextents<int, 2>(128, L), metal::array<int, 2>{1, 3072});
-    tt_bf tKV(KVs, dextents<int, 2>(128, 32), metal::array<int, 2>{1, 128});
+    tt_bf tV(Vs, dextents<int, 2>(128, 32), metal::array<int, 2>{1, 128});
+    tt_bf tK(Ks, dextents<int, 2>(128, 32), metal::array<int, 2>{1, 128});
 
     constexpr auto s_desc = matmul2d_descriptor(
         16, 32, 128, false, true, false,
@@ -3533,7 +3565,7 @@ kernel void ink_relattn_nax_qkv(
     matmul2d<o_desc, execution_simdgroup> o_op;
 
     auto q_ref = tQ.slice<128, 16>(0, 0);
-    auto kv_ref = tKV.slice<128, 32>(0, 0);
+    auto kv_ref = tK.slice<128, 32>(0, 0);
     auto Sc = s_op.get_destination_cooperative_tensor<decltype(q_ref), decltype(kv_ref), float>();
     auto Pc = o_op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
     auto Oc = o_op.get_destination_cooperative_tensor<decltype(Pc), decltype(kv_ref), float>();
@@ -3574,20 +3606,19 @@ kernel void ink_relattn_nax_qkv(
     const int lo = (params.is_sliding != 0u) ? max(0, a_first - 1023) : 0;
     int k0 = (lo / 32) * 32;
 
-    auto unpack_kv32 = [&](int base_k, bool is_v) {
-        const device void* src_buf = is_v ? v_cache : k_cache;
+    auto unpack_kv32 = [&](uint base_k) {
         #pragma unroll
         for (uint j = 0; j < 8u; ++j) {
-            const uint idx = j * 128u + tid; // 0..1023 (32 keys x 32 float4 lanes)
-            const uint rk = idx >> 5;        // 0..31
-            const uint lp = idx & 31u;       // 0..31
-            const int key = base_k + int(rk);
-            bfloat4 val = bfloat4(bfloat(0.0f));
-            if (key < S) {
-                const uint slot = (params.is_sliding != 0u) ? (uint(key) % params.kv_cap) : uint(key);
-                val = bfloat4(read_kv_head_128(lp, slot, hk, is_v, params.kv_mode, src_buf, kv_scales));
+            const uint idx = j * 128u + tid;
+            const uint key = base_k + (idx >> 5);
+            const uint lane = idx & 31u;
+            bfloat4 k = bfloat4(0), v = bfloat4(0);
+            if (key < params.total_seq) {
+                k = bfloat4(read_kv_head_128(lane, key, hk, false, params.kv_mode, k_cache, kv_scales));
+                v = bfloat4(read_kv_head_128(lane, key, hk, true, params.kv_mode, v_cache, kv_scales));
             }
-            *(threadgroup uint2*)(KVs + rk * 128u + lp * 4u) = as_type<uint2>(val);
+            ((threadgroup bfloat4*)Ks)[idx] = k;
+            ((threadgroup bfloat4*)Vs)[idx] = v;
         }
     };
 
@@ -3638,10 +3669,10 @@ kernel void ink_relattn_nax_qkv(
     // Loop 1: Global far keys (dist >= 1024 for all 64x32 pairs)
     if (params.is_sliding == 0u) {
         for (; k0 + 31 <= a_first - 1024; k0 += 32) {
-            unpack_kv32(k0, false);
+            unpack_kv32(k0);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (sg_act) {
-                auto ks = tKV.slice<128, 32>(0, 0);
+                auto ks = tK.slice<128, 32>(0, 0);
                 if (q_full) { auto qs = tQ.slice<128, 16>(0, q_sg); s_op.run(qs, ks, Sc); }
                 else        { auto qs = tQ.slice(0, q_sg);          s_op.run(qs, ks, Sc); }
                 #pragma unroll
@@ -3652,12 +3683,7 @@ kernel void ink_relattn_nax_qkv(
                     Sc[12u + e] = row1_ok ? (Sc[12u + e] * qscale) : -INFINITY;
                 }
                 softmax_update_pc();
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            unpack_kv32(k0, true);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg_act) {
-                auto vs = tKV.slice<128, 32>(0, 0);
+                auto vs = tV.slice<128, 32>(0, 0);
                 o_op.run(Pc, vs, Oc);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3667,10 +3693,10 @@ kernel void ink_relattn_nax_qkv(
     // Loop 2: Near / Causal / Sliding keys
     for (; k0 <= a_last; k0 += 32) {
         const bool sg_work = sg_act && (k0 <= a_sg_last);
-        unpack_kv32(k0, false);
+        unpack_kv32(k0);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg_work) {
-            auto ks = tKV.slice<128, 32>(0, 0);
+            auto ks = tK.slice<128, 32>(0, 0);
             if (q_full) { auto qs = tQ.slice<128, 16>(0, q_sg); s_op.run(qs, ks, Sc); }
             else        { auto qs = tQ.slice(0, q_sg);          s_op.run(qs, ks, Sc); }
             #pragma unroll
@@ -3714,12 +3740,7 @@ kernel void ink_relattn_nax_qkv(
                 }
             }
             softmax_update_pc();
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        unpack_kv32(k0, true);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg_work) {
-            auto vs = tKV.slice<128, 32>(0, 0);
+            auto vs = tV.slice<128, 32>(0, 0);
             o_op.run(Pc, vs, Oc);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4795,57 +4816,53 @@ kernel void ink_argmax_rows(
     }
 }
 
+// One SIMD group per vocabulary tile. Compare the softcapped FP32 values
+// at both levels so that ties caused by saturation select the first token.
 kernel void ink_logit_softcap_argmax(
-    const device bfloat* raw_logits     [[buffer(0)]],
-    device uint32_t* out_tokens         [[buffer(1)]],
-    constant InkLogitParams& params     [[buffer(2)]],
-    uint3 tg_pos                        [[threadgroup_position_in_grid]],
-    uint3 tid_vec                       [[thread_position_in_threadgroup]],
-    uint3 tg_size                       [[threads_per_threadgroup]],
-    uint lane                           [[thread_index_in_simdgroup]],
-    uint sg                             [[simdgroup_index_in_threadgroup]]
+    const device bfloat* raw_logits [[buffer(0)]],
+    device uint2* partials          [[buffer(1)]],
+    constant InkLogitParams& params [[buffer(2)]],
+    uint2 tile                      [[threadgroup_position_in_grid]],
+    uint2 grid                      [[threadgroups_per_grid]],
+    uint lane                       [[thread_index_in_simdgroup]]
 ) {
-    const uint row = tg_pos.x;
-    if (row >= params.rows) return;
-
-    const uint tid = tid_vec.x;
-    const uint nt = tg_size.x;
-    const uint nsg = (nt + 31u) >> 5;
-    const uint UV = min(params.unpadded_vocab, params.vocab_size);
-    const float cap = params.softcap;
-    const float inv_cap = 1.0f / cap;
-    const device bfloat* row_ptr = raw_logits + size_t(row) * size_t(params.vocab_size);
-
-    float best_val = -INFINITY;
-    uint best_idx = 0u;
-    for (uint v = tid; v < UV; v += nt) {
-        const float val = safe_tanh(float(row_ptr[v]) * inv_cap) * cap;
-        if (val > best_val) {
-            best_val = val;
-            best_idx = v;
+    const uint count = min(params.unpadded_vocab, params.vocab_size);
+    const device bfloat* row = raw_logits + size_t(tile.y) * params.vocab_size;
+    const float inv_cap = 1.0f / params.softcap;
+    float best = -INFINITY;
+    uint idx = 0;
+    for (uint v = tile.x * 32u + lane; v < count; v += grid.x * 32u) {
+        const float val = safe_tanh(float(row[v]) * inv_cap) * params.softcap;
+        if (val > best) {
+            best = val;
+            idx = v;
         }
     }
+    const float top = simd_max(best);
+    const uint win = simd_min(best == top ? idx : UINT_MAX);
+    if (lane == 0) partials[tile.y * grid.x + tile.x] = uint2(as_type<uint>(top), win);
+}
 
-    const float sg_best = simd_max(best_val);
-    const uint sg_idx = simd_min((best_val == sg_best) ? best_idx : 0xFFFFFFFFu);
-
-    threadgroup float s_val[32];
-    threadgroup uint s_idx[32];
-    if (lane == 0u) {
-        s_val[sg] = sg_best;
-        s_idx[sg] = sg_idx;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg == 0u) {
-        const float v = (lane < nsg) ? s_val[lane] : -INFINITY;
-        const uint idx = (lane < nsg) ? s_idx[lane] : 0xFFFFFFFFu;
-        const float top = simd_max(v);
-        const uint win = simd_min((v == top) ? idx : 0xFFFFFFFFu);
-        if (lane == 0u) {
-            out_tokens[row] = win;
+kernel void ink_logit_argmax_final(
+    const device uint2* partials [[buffer(0)]],
+    device uint* out_tokens      [[buffer(1)]],
+    constant uint& tiles         [[buffer(2)]],
+    uint row                     [[threadgroup_position_in_grid]],
+    uint lane                    [[thread_index_in_simdgroup]]
+) {
+    float best = -INFINITY;
+    uint idx = UINT_MAX;
+    for (uint i = lane; i < tiles; i += 32u) {
+        const uint2 p = partials[row * tiles + i];
+        const float val = as_type<float>(p.x);
+        if (val > best || (val == best && p.y < idx)) {
+            best = val;
+            idx = p.y;
         }
     }
+    const float top = simd_max(best);
+    const uint win = simd_min(best == top ? idx : UINT_MAX);
+    if (lane == 0) out_tokens[row] = win;
 }
 
 // ============================================================================
@@ -7567,11 +7584,11 @@ kernel void ink_rms_norm_gated_bf16(
 }
 
 // 15E. Single-TG Compact MoE Tile Descriptor Builder (Grid: (1, 1, 1), TG: (256, 1, 1))
-//      Supports arbitrary max_batch (up to 2048+) & dynamic BM=32/64 (params._pad1)!
+//      Supports arbitrary max_batch (up to 2048+) & per-expert BM=32/64.
 kernel void ink_moe_build_tiles(
     const device uint32_t* topk_idx     [[buffer(0)]], // [rows * 8]
     device uint32_t* tile_count_out     [[buffer(1)]], // [4] -> [0] = total_tiles
-    device uint4* tiles_out             [[buffer(2)]], // [max_tiles] {expert, rmap_base, cnt, tile_m0}
+    device uint4* tiles_out             [[buffer(2)]], // [max_tiles] {expert, tile_rmap_base, live_rows, tile_bm}
     device uint32_t* rmap_out           [[buffer(3)]], // [rows * 8] rs indices grouped by expert
     constant InkMoeParams& params       [[buffer(4)]],
     uint3 tid_vec                       [[thread_position_in_threadgroup]],
@@ -7580,7 +7597,6 @@ kernel void ink_moe_build_tiles(
 ) {
     const uint tid = tid_vec.x;
     const uint total_rs = params.rows * params.top_k;
-    const uint tile_bm = (params._pad1 == 64u) ? 64u : 32u;
 
     threadgroup atomic_uint s_cnt[128];
     threadgroup atomic_uint s_cur[128];
@@ -7603,7 +7619,7 @@ kernel void ink_moe_build_tiles(
     uint my_cnt = 0u, my_nt = 0u, r_excl = 0u, t_excl = 0u;
     if (tid < 128u) {
         my_cnt = atomic_load_explicit(&s_cnt[tid], memory_order_relaxed);
-        my_nt = (my_cnt + tile_bm - 1u) / tile_bm;
+        my_nt = (my_cnt + 63u) / 64u;
         r_excl = simd_prefix_exclusive_sum(my_cnt);
         const uint r_sum = simd_sum(my_cnt);
         t_excl = simd_prefix_exclusive_sum(my_nt);
@@ -7629,7 +7645,9 @@ kernel void ink_moe_build_tiles(
             tile_count_out[0] = s_warp_tile[0] + s_warp_tile[1] + s_warp_tile[2] + s_warp_tile[3];
         }
         for (uint t = 0u; t < my_nt; ++t) {
-            tiles_out[t_off + t] = uint4(tid, r_off, my_cnt, t * tile_bm);
+            const uint start = t * 64u;
+            const uint live = min(my_cnt - start, 64u);
+            tiles_out[t_off + t] = uint4(tid, r_off + start, live, live <= 32u ? 32u : 64u);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -7693,10 +7711,8 @@ kernel void ink_moe_w13_prefill(
     const uint expert_e = tile.x;
     const uint rmap_base = tile.y;
     const uint cnt = tile.z;
-    const uint m0 = tile.w;
-    if (cnt == 0u || m0 >= cnt) return;
 
-    const bool use_bm64 = (params._pad1 == 64u);
+    const bool use_bm64 = (tile.w == 64u);
     const bool is_nvfp4 = (params.mode == 4u);
     const uint tid = tid_vec.x;
 
@@ -7748,7 +7764,7 @@ kernel void ink_moe_w13_prefill(
     const uint fk = uint(a0_coord[0]);
     const uint fm = uint(a0_coord[1]);
 
-    const uint r_loc0 = use_bm64 ? (m0 + sg_m * 32u) : (m0 + sg_m * 16u);
+    const uint r_loc0 = sg_m * (use_bm64 ? 32u : 16u);
     const uint r_loc1 = r_loc0 + 16u;
 
     const bool ok0a = (r_loc0 + fm < cnt);
@@ -7907,10 +7923,8 @@ kernel void ink_moe_w2_prefill(
     const uint expert_e = tile.x;
     const uint rmap_base = tile.y;
     const uint cnt = tile.z;
-    const uint m0 = tile.w;
-    if (cnt == 0u || m0 >= cnt) return;
 
-    const bool use_bm64 = (params._pad1 == 64u);
+    const bool use_bm64 = (tile.w == 64u);
     const bool is_nvfp4 = (params.mode == 4u);
     const uint tid = tid_vec.x;
 
@@ -7954,7 +7968,7 @@ kernel void ink_moe_w2_prefill(
     const uint fk = uint(a0_coord[0]);
     const uint fm = uint(a0_coord[1]);
 
-    const uint r_loc0 = use_bm64 ? (m0 + sg_m * 32u) : (m0 + sg_m * 16u);
+    const uint r_loc0 = sg_m * (use_bm64 ? 32u : 16u);
     const uint r_loc1 = r_loc0 + 16u;
 
     const bool ok0a = (r_loc0 + fm < cnt);

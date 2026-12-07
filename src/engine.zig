@@ -277,6 +277,7 @@ pub const Kernels = struct {
     qkv_prep: c_int,
     banded_attention: c_int,
     relattn_nax_bf16: c_int,
+    kv_unpack_bf16: c_int,
     relattn_nax_qkv: c_int,
     relslots_splitk: c_int,
     relslots_combine: c_int,
@@ -287,6 +288,7 @@ pub const Kernels = struct {
     moe_w2_reduce: c_int,
     logit_softcap: c_int,
     argmax_rows: c_int,
+    logit_argmax_final: c_int,
     logit_softcap_argmax: c_int,
     copy_u32: c_int,
     store_tap: c_int,
@@ -302,6 +304,7 @@ pub const Kernels = struct {
     rms_norm_gated_bf16: c_int,
     mlp_prep_fused: c_int,
     qmm_qkv_fused: c_int,
+    q8_xsum: c_int,
     qmm_qkv_nax: c_int,
     kv_conv_fused: c_int,
     short_conv_strip: c_int,
@@ -354,6 +357,7 @@ pub const Kernels = struct {
             .qkv_prep = try get(ctx, "ink_qkv_prep"),
             .banded_attention = try get(ctx, "ink_banded_attention"),
             .relattn_nax_bf16 = try get(ctx, "ink_relattn_nax_bf16"),
+            .kv_unpack_bf16 = try get(ctx, "ink_kv_unpack_bf16"),
             .relattn_nax_qkv = try get(ctx, "ink_relattn_nax_qkv"),
             .relslots_splitk = try get(ctx, "ink_relslots_splitk"),
             .relslots_combine = try get(ctx, "ink_relslots_combine"),
@@ -364,6 +368,7 @@ pub const Kernels = struct {
             .moe_w2_reduce = try get(ctx, "ink_moe_w2_reduce"),
             .logit_softcap = try get(ctx, "ink_logit_softcap"),
             .argmax_rows = try get(ctx, "ink_argmax_rows"),
+            .logit_argmax_final = try get(ctx, "ink_logit_argmax_final"),
             .logit_softcap_argmax = try get(ctx, "ink_logit_softcap_argmax"),
             .copy_u32 = try get(ctx, "ink_copy_u32"),
             .store_tap = try get(ctx, "ink_store_tap"),
@@ -377,6 +382,7 @@ pub const Kernels = struct {
             .rms_norm_gated_bf16 = try get(ctx, "ink_rms_norm_gated_bf16"),
             .mlp_prep_fused = try get(ctx, "ink_mlp_prep_fused"),
             .qmm_qkv_fused = try get(ctx, "ink_qmm_qkv_fused"),
+            .q8_xsum = try get(ctx, "ink_q8_xsum"),
             .qmm_qkv_nax = try get(ctx, "ink_qmm_qkv_nax"),
             .kv_conv_fused = try get(ctx, "ink_kv_conv_fused"),
             .short_conv_strip = try get(ctx, "ink_short_conv_strip"),
@@ -412,6 +418,7 @@ pub const Kernels = struct {
 
 pub const StateArena = struct {
     pub const max_batch: usize = 2048;
+    const logit_tiles: u32 = 256;
     pub const max_logits_rows: usize = 16;
     pub const max_verify_rows: usize = 16;
     pub const max_splitk_rows: usize = 32;
@@ -440,6 +447,9 @@ pub const StateArena = struct {
     conv_states: [2][Arch.num_visits][4]BufRef,
     verify_windows: [Arch.num_visits][4]BufRef,
 
+    staged_k: BufRef,
+    staged_v: BufRef,
+
     // Backbone scratch
     token_ids: BufRef,
     h_buf: BufRef,
@@ -455,6 +465,7 @@ pub const StateArena = struct {
     loop_part_f32: BufRef, // [3 * 16, 16, 64] f32
     loop_low_bf16: BufRef, // [3, max_batch, 64] bf16
     loop_gated_f32: BufRef, // [3, max_batch, 2304] f32
+    q8_sums: BufRef,
     xq_bf16: BufRef,
     xk_bf16: BufRef,
     xv_bf16: BufRef,
@@ -479,6 +490,7 @@ pub const StateArena = struct {
     moe_act: BufRef, // [max_batch, 8, 1152] bf16
     moe_slot_out: BufRef, // [max_batch, 8, 2304] bf16
     mlp_out_f32: BufRef, // [max_batch, 2304] f32
+    logit_partials: BufRef, // [max_logits_rows, logit_tiles] (value, token)
     logits_raw_bf16: BufRef, // [max_logits_rows, 201024] bf16 (also used for DSpark base_logits!)
     logits_f32: BufRef, // [max_logits_rows, 201024] f32
     out_tokens: BufRef, // [max_logits_rows] u32
@@ -561,6 +573,9 @@ pub const StateArena = struct {
                 .{ .offset = 0, .len = 0 };
         }
         arena.kv_bytes = cursor;
+        const staging_bytes: usize = if (kv_mode == .bf16) 0 else slide_cap * Arch.dkv * 2;
+        arena.staged_k = bump(&cursor, staging_bytes);
+        arena.staged_v = bump(&cursor, staging_bytes);
 
         const conv_start = std.mem.alignForward(usize, cursor, 256);
         cursor = conv_start;
@@ -596,6 +611,7 @@ pub const StateArena = struct {
         arena.loop_part_f32 = bump(&cursor, 3 * 16 * 16 * 64 * @sizeOf(f32));
         arena.loop_low_bf16 = bump(&cursor, 3 * max_batch * 64 * 2);
         arena.loop_gated_f32 = bump(&cursor, 3 * max_batch * H * @sizeOf(f32));
+        arena.q8_sums = bump(&cursor, 3 * max_batch * (H / 64) * @sizeOf(f32));
         arena.xq_bf16 = bump(&cursor, max_batch * H * 2);
         arena.xk_bf16 = bump(&cursor, max_batch * H * 2);
         arena.xv_bf16 = bump(&cursor, max_batch * H * 2);
@@ -620,6 +636,7 @@ pub const StateArena = struct {
         arena.moe_act = bump(&cursor, max_batch * Arch.top_k * Arch.intermediate_size * 2);
         arena.moe_slot_out = bump(&cursor, max_batch * Arch.top_k * H * 2);
         arena.mlp_out_f32 = bump(&cursor, max_verify_rows * H * @sizeOf(f32));
+        arena.logit_partials = bump(&cursor, max_logits_rows * logit_tiles * 2 * @sizeOf(u32));
         arena.logits_raw_bf16 = bump(&cursor, max_logits_rows * Arch.vocab_size * 2);
         arena.logits_f32 = bump(&cursor, max_logits_rows * Arch.vocab_size * @sizeOf(f32));
         arena.out_tokens = bump(&cursor, max_logits_rows * @sizeOf(u32));
@@ -929,6 +946,28 @@ pub const Engine = struct {
         c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.rms_norm_bf16, rows, 1, 1, 256, 1, 1);
     }
 
+    fn dispatchQ8Sums(self: *const Engine, x: usize, rows: u32, k: u32, slices: u32) void {
+        const groups = k / 64;
+        c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, x, 0);
+        self.setABuf(self.arena.xk_bf16, 1);
+        self.setABuf(self.arena.xv_bf16, 2);
+        self.setABuf(self.arena.q8_sums, 3);
+        self.setBytes(u32, &groups, 4);
+        c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.q8_xsum, (groups + 63) / 64, rows, slices, 128, 1, 1);
+    }
+
+    fn dispatchLogitArgmax(self: *const Engine, params: *const InkLogitParams) void {
+        const tiles = StateArena.logit_tiles;
+        self.setABuf(self.arena.logits_raw_bf16, 0);
+        self.setABuf(self.arena.logit_partials, 1);
+        self.setBytes(InkLogitParams, params, 2);
+        c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.logit_softcap_argmax, tiles, params.rows, 1, 32, 1, 1);
+        self.setABuf(self.arena.logit_partials, 0);
+        self.setABuf(self.arena.out_tokens, 1);
+        self.setBytes(u32, &tiles, 2);
+        c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.logit_argmax_final, params.rows, 1, 1, 32, 1, 1);
+    }
+
     fn dispatchQmm(
         self: *const Engine,
         x_off: usize,
@@ -936,6 +975,10 @@ pub const Engine = struct {
         y_off: usize,
         rows: u32,
     ) void {
+        if (rows > 8 and ql.mode == .affine_q8_gs64) {
+            self.dispatchQ8Sums(x_off, rows, ql.in_dim, 1);
+            self.setABuf(self.arena.q8_sums, 6);
+        }
         c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, x_off, 0);
         self.setWBuf(ql.weight, 1);
         self.setWBuf(ql.scales, 2);
@@ -961,6 +1004,8 @@ pub const Engine = struct {
     }
 
     fn dispatchQmmQkvNax(self: *const Engine, lw: *const LayerWeights, rows: u32, variant: u32) void {
+        self.dispatchQ8Sums(self.arena.xq_bf16.offset, rows, Arch.hidden_size, 3);
+        self.setABuf(self.arena.q8_sums, 16);
         self.setABuf(self.arena.xq_bf16, 0);
         self.setABuf(self.arena.xk_bf16, 1);
         self.setABuf(self.arena.xv_bf16, 2);
@@ -1259,7 +1304,21 @@ pub const Engine = struct {
 
         if (rows >= self.config.flash_prefill_min_rows) {
             self.setBytes(InkAttnParams, &atp, 8);
-            const attn_k = if (self.arena.kv_mode == .bf16) self.kernels.relattn_nax_bf16 else self.kernels.relattn_nax_qkv;
+            const stage = self.arena.kv_mode != .bf16 and (is_sliding or total_seq <= StateArena.slide_cap);
+            if (stage) {
+                // Each SIMD group unpacks one head, preserving the physical ring layout.
+                self.setABuf(self.arena.staged_k, 9);
+                self.setABuf(self.arena.staged_v, 10);
+                // Direct attention reads aligned 32-key tiles. Include the oldest
+                // partially visible tile and zero the masked end of the last tile.
+                const first_key = if (is_sliding) (total_seq - rows -| 1023) & ~@as(u32, 31) else 0;
+                const slots = if (is_sliding) std.mem.alignForward(u32, total_seq - first_key, 32) else total_seq;
+                self.setBytes(u32, &first_key, 11);
+                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.kv_unpack_bf16, slots, 1, 1, 256, 1, 1);
+                self.setABuf(self.arena.staged_k, 4);
+                self.setABuf(self.arena.staged_v, 5);
+            }
+            const attn_k = if (stage or self.arena.kv_mode == .bf16) self.kernels.relattn_nax_bf16 else self.kernels.relattn_nax_qkv;
             c.ink_metal_dispatch_threadgroups(self.ctx, attn_k, (rows + 63) / 64, 24, 1, 128, 1, 1);
         } else if (rows <= StateArena.max_splitk_rows) {
             const max_n_keys: u32 = if (is_sliding) @min(@as(u32, 1024), total_seq) else total_seq;
@@ -1710,16 +1769,13 @@ pub const Engine = struct {
                 self.setBytes(InkMoeParams, &moe_p, 8);
                 c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_w2_reduce, 72, rows, 1, 128, 1, 1);
             } else {
-                const tile_bm: u32 = if (rows >= 768) 64 else 32;
-                const max_tiles: u32 = 128 + ((rows * @as(u32, Arch.top_k)) / tile_bm);
-                var moe_tile_p = moe_p;
-                moe_tile_p._pad1 = tile_bm;
+                const max_tiles: u32 = 128 + ((rows * @as(u32, Arch.top_k)) / 64);
 
                 self.setABuf(self.arena.topk_idx, 0);
                 self.setABuf(self.arena.moe_tile_count, 1);
                 self.setABuf(self.arena.moe_tiles, 2);
                 self.setABuf(self.arena.moe_rmap, 3);
-                self.setBytes(InkMoeParams, &moe_tile_p, 4);
+                self.setBytes(InkMoeParams, &moe_p, 4);
                 c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_build_tiles, 1, 1, 1, 256, 1, 1);
 
                 self.setABuf(self.arena.xq_bf16, 0);
@@ -1731,7 +1787,7 @@ pub const Engine = struct {
                 self.setWBuf(lw.w13.biases, 6);
                 self.setWBuf(lw.w13.global_scale, 7);
                 self.setABuf(self.arena.moe_act, 8);
-                self.setBytes(InkMoeParams, &moe_tile_p, 9);
+                self.setBytes(InkMoeParams, &moe_p, 9);
                 c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_w13_prefill, 36, max_tiles, 1, 128, 1, 1);
 
                 self.setABuf(self.arena.moe_act, 0);
@@ -1742,7 +1798,7 @@ pub const Engine = struct {
                 self.setWBuf(lw.w2.scales, 5);
                 self.setWBuf(lw.w2.biases, 6);
                 self.setABuf(self.arena.moe_slot_out, 7);
-                self.setBytes(InkMoeParams, &moe_tile_p, 8);
+                self.setBytes(InkMoeParams, &moe_p, 8);
                 c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_w2_prefill, 36, max_tiles, 1, 128, 1, 1);
 
                 if (rows <= 16) {
@@ -1751,7 +1807,7 @@ pub const Engine = struct {
                     self.setABuf(self.arena.topk_weights, 2);
                     self.setWBuf(lw.w2.global_scale, 3);
                     self.setABuf(self.arena.mlp_out_f32, 4);
-                    self.setBytes(InkMoeParams, &moe_tile_p, 5);
+                    self.setBytes(InkMoeParams, &moe_p, 5);
                     c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_sum_slots, 9, rows, 1, 256, 1, 1);
                 } else {
                     const strip: u32 = if (rows <= 512) 32 else 64;
@@ -1765,7 +1821,7 @@ pub const Engine = struct {
                     self.setABuf(self.arena.conv_states[nxt_bank][visit_idx][3], 6);
                     self.setABuf(self.arena.residual_f32, 7);
                     self.setABuf(self.arena.h_buf, 8);
-                    self.setBytes(InkMoeParams, &moe_tile_p, 9);
+                    self.setBytes(InkMoeParams, &moe_p, 9);
                     c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_sum_conv_strip, 9, num_strips, 1, 64, 1, 1);
                 }
             }
@@ -1842,10 +1898,7 @@ pub const Engine = struct {
                 self.setBytes(InkLogitParams, &lp, 2);
                 c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.argmax_rows, logit_rows, 1, 1, 256, 1, 1);
             } else {
-                self.setABuf(self.arena.logits_raw_bf16, 0);
-                self.setABuf(self.arena.out_tokens, 1);
-                self.setBytes(InkLogitParams, &lp, 2);
-                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.logit_softcap_argmax, logit_rows, 1, 1, 256, 1, 1);
+                self.dispatchLogitArgmax(&lp);
             }
         }
 
@@ -2540,13 +2593,12 @@ pub const Engine = struct {
         }
         prof.attn_qmm_ms = c.ink_metal_commit_wait(self.ctx);
 
-        const prof_tile_bm: u32 = if (rows >= 768) 64 else 32;
-        const prof_max_tiles: u32 = 128 + ((rows * 8) / prof_tile_bm);
+        const prof_max_tiles: u32 = 128 + ((rows * 8) / 64);
 
         c.ink_metal_begin(self.ctx, 0);
         for (self.schedule) |vis| {
             const lw = &self.weights.layers[vis.layer_idx];
-            const mp = InkMoeParams{ .rows = rows, .mode = @intFromEnum(lw.w13.mode), ._pad0 = 1, ._pad1 = prof_tile_bm };
+            const mp = InkMoeParams{ .rows = rows, .mode = @intFromEnum(lw.w13.mode), ._pad0 = 1 };
             if (rows <= 8) {
                 self.setABuf(self.arena.xq_bf16, 0);
                 self.setABuf(self.arena.topk_idx, 1);
@@ -2583,7 +2635,7 @@ pub const Engine = struct {
         c.ink_metal_begin(self.ctx, 0);
         for (self.schedule) |vis| {
             const lw = &self.weights.layers[vis.layer_idx];
-            const mp = InkMoeParams{ .rows = rows, .mode = @intFromEnum(lw.w2.mode), ._pad0 = 1, ._pad1 = prof_tile_bm };
+            const mp = InkMoeParams{ .rows = rows, .mode = @intFromEnum(lw.w2.mode), ._pad0 = 1 };
             if (rows <= 8) {
                 self.setABuf(self.arena.moe_act, 0);
                 self.setABuf(self.arena.topk_idx, 1);
@@ -2667,10 +2719,7 @@ pub const Engine = struct {
         c.ink_metal_begin(self.ctx, 0);
         self.dispatchQmm(self.arena.h_buf.offset, self.weights.lm_head, self.arena.logits_raw_bf16.offset, lrows);
         const lp = InkLogitParams{ .rows = lrows };
-        self.setABuf(self.arena.logits_raw_bf16, 0);
-        self.setABuf(self.arena.out_tokens, 1);
-        self.setBytes(InkLogitParams, &lp, 2);
-        c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.logit_softcap_argmax, lrows, 1, 1, 256, 1, 1);
+        self.dispatchLogitArgmax(&lp);
         prof.lm_head_ms = c.ink_metal_commit_wait(self.ctx);
 
         const accounted = prof.attn_qmm_ms + prof.moe_w13_ms + prof.moe_w2_ms + prof.moe_route_ms + prof.banded_attn_ms + prof.lm_head_ms;
