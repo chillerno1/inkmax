@@ -934,7 +934,7 @@ pub fn main(init: std.process.Init) !void {
     var model_dir: []const u8 = resolveDefaultModelDir(&default_model_buf);
     var golden_dir: []const u8 = default_golden_dir;
     var ledger_path: []const u8 = default_ledger_path;
-    var tag: []const u8 = "inkmax-v5";
+    var tag: []const u8 = "inkmax-v6";
     var prompt: []const u8 = "What is 17 * 23? Reply briefly.";
     var host: []const u8 = "127.0.0.1";
     var port: u16 = 8080;
