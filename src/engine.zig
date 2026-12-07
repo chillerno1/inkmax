@@ -276,6 +276,10 @@ pub const Kernels = struct {
     conv_rollback: c_int,
     qkv_prep: c_int,
     banded_attention: c_int,
+    relattn_nax_bf16: c_int,
+    relattn_nax_qkv: c_int,
+    relslots_splitk: c_int,
+    relslots_combine: c_int,
     moe_route: c_int,
     moe_route_logits: c_int,
     moe_route_select: c_int,
@@ -298,11 +302,17 @@ pub const Kernels = struct {
     rms_norm_gated_bf16: c_int,
     mlp_prep_fused: c_int,
     qmm_qkv_fused: c_int,
+    qmm_qkv_nax: c_int,
     kv_conv_fused: c_int,
+    short_conv_strip: c_int,
+    dual_kv_conv_strip: c_int,
+    moe_route_logits_nax: c_int,
     moe_build_buckets: c_int,
+    moe_build_tiles: c_int,
     moe_w13_prefill: c_int,
     moe_w2_prefill: c_int,
     moe_sum_slots: c_int,
+    moe_sum_conv_strip: c_int,
 
     // DSpark kernels
     dspark_mix_rmsnorm: c_int,
@@ -343,6 +353,10 @@ pub const Kernels = struct {
             .conv_rollback = try get(ctx, "ink_conv_rollback"),
             .qkv_prep = try get(ctx, "ink_qkv_prep"),
             .banded_attention = try get(ctx, "ink_banded_attention"),
+            .relattn_nax_bf16 = try get(ctx, "ink_relattn_nax_bf16"),
+            .relattn_nax_qkv = try get(ctx, "ink_relattn_nax_qkv"),
+            .relslots_splitk = try get(ctx, "ink_relslots_splitk"),
+            .relslots_combine = try get(ctx, "ink_relslots_combine"),
             .moe_route = try get(ctx, "ink_moe_route"),
             .moe_route_logits = try get(ctx, "ink_moe_route_logits"),
             .moe_route_select = try get(ctx, "ink_moe_route_select"),
@@ -363,11 +377,17 @@ pub const Kernels = struct {
             .rms_norm_gated_bf16 = try get(ctx, "ink_rms_norm_gated_bf16"),
             .mlp_prep_fused = try get(ctx, "ink_mlp_prep_fused"),
             .qmm_qkv_fused = try get(ctx, "ink_qmm_qkv_fused"),
+            .qmm_qkv_nax = try get(ctx, "ink_qmm_qkv_nax"),
             .kv_conv_fused = try get(ctx, "ink_kv_conv_fused"),
+            .short_conv_strip = try get(ctx, "ink_short_conv_strip"),
+            .dual_kv_conv_strip = try get(ctx, "ink_dual_kv_conv_strip"),
+            .moe_route_logits_nax = try get(ctx, "ink_moe_route_logits_nax"),
             .moe_build_buckets = try get(ctx, "ink_moe_build_buckets"),
+            .moe_build_tiles = try get(ctx, "ink_moe_build_tiles"),
             .moe_w13_prefill = try get(ctx, "ink_moe_w13_prefill"),
             .moe_w2_prefill = try get(ctx, "ink_moe_w2_prefill"),
             .moe_sum_slots = try get(ctx, "ink_moe_sum_slots"),
+            .moe_sum_conv_strip = try get(ctx, "ink_moe_sum_conv_strip"),
             .dspark_mix_rmsnorm = try get(ctx, "ink_dspark_mix_rmsnorm"),
             .dspark_mlp_fused = try get(ctx, "ink_dspark_mlp_fused"),
             .rope_qk = try get(ctx, "ink_rope_qk"),
@@ -391,10 +411,11 @@ pub const Kernels = struct {
 // ============================================================================
 
 pub const StateArena = struct {
-    pub const max_batch: usize = 512;
+    pub const max_batch: usize = 2048;
     pub const max_logits_rows: usize = 16;
     pub const max_verify_rows: usize = 16;
-    pub const slide_cap: u32 = 1040;
+    pub const max_splitk_rows: usize = 32;
+    pub const slide_cap: u32 = 4096;
     pub const dspark_ctx_cap: u32 = 1040;
     pub const num_sliding_visits: usize = 40;
     pub const num_full_visits: usize = 8;
@@ -414,11 +435,10 @@ pub const StateArena = struct {
     full_v: [num_full_visits]BufRef,
     full_scales: [num_full_visits]BufRef,
 
-    // Conv states & rollback windows
+    // Conv states (2-bank double-buffered for race-free multi-die strip prefill) & rollback windows
     conv_states_all: BufRef,
-    conv_states: [Arch.num_visits][4]BufRef,
+    conv_states: [2][Arch.num_visits][4]BufRef,
     verify_windows: [Arch.num_visits][4]BufRef,
-    prefill_conv_window: BufRef,
 
     // Backbone scratch
     token_ids: BufRef,
@@ -439,8 +459,6 @@ pub const StateArena = struct {
     xk_bf16: BufRef,
     xv_bf16: BufRef,
     in_proj_buf: BufRef, // [max_batch, 8600] bf16
-    q_slice_buf: BufRef, // [max_batch, 3072] bf16
-    tail_slice_buf: BufRef, // [max_batch, 3480] bf16
     k_proj_buf: BufRef, // [max_batch, 1056] bf16
     v_proj_buf: BufRef, // [max_batch, 1056] bf16
     k_conv_out: BufRef, // [max_batch, 1024] bf16
@@ -448,13 +466,16 @@ pub const StateArena = struct {
     q_prep: BufRef, // [max_batch, 3072] bf16
     r_prep: BufRef, // [max_batch, 384] bf16
     attn_out: BufRef, // [max_batch, 3072] bf16
+    attn_part_o: BufRef, // [max_splitk_rows, 24, 32, 128] f32
+    attn_part_ml: BufRef, // [max_splitk_rows, 24, 32, 2] f32
     o_out: BufRef, // [max_batch, 2304] bf16
     residual_f32: BufRef, // [max_batch, 2304] f32
     router_logits: BufRef, // [max_batch, 128] f32
     topk_idx: BufRef, // [max_batch, 8] u32
     topk_weights: BufRef, // [max_batch, 8] f32
-    moe_expert_counts: BufRef, // [128] u32
-    moe_expert_buckets: BufRef, // [128, max_batch] u32
+    moe_tile_count: BufRef, // [4] u32
+    moe_tiles: BufRef, // [1024, 4] u32 (uint4 descriptors)
+    moe_rmap: BufRef, // [max_batch * 8] u32
     moe_act: BufRef, // [max_batch, 8, 1152] bf16
     moe_slot_out: BufRef, // [max_batch, 8, 2304] bf16
     mlp_out_f32: BufRef, // [max_batch, 2304] f32
@@ -543,11 +564,13 @@ pub const StateArena = struct {
 
         const conv_start = std.mem.alignForward(usize, cursor, 256);
         cursor = conv_start;
-        for (0..Arch.num_visits) |v| {
-            arena.conv_states[v][0] = bump(&cursor, 3 * Arch.dkv * @sizeOf(f32));
-            arena.conv_states[v][1] = bump(&cursor, 3 * Arch.dkv * @sizeOf(f32));
-            arena.conv_states[v][2] = bump(&cursor, 3 * Arch.hidden_size * @sizeOf(f32));
-            arena.conv_states[v][3] = bump(&cursor, 3 * Arch.hidden_size * @sizeOf(f32));
+        for (0..2) |bank| {
+            for (0..Arch.num_visits) |v| {
+                arena.conv_states[bank][v][0] = bump(&cursor, 3 * Arch.dkv * @sizeOf(f32));
+                arena.conv_states[bank][v][1] = bump(&cursor, 3 * Arch.dkv * @sizeOf(f32));
+                arena.conv_states[bank][v][2] = bump(&cursor, 3 * Arch.hidden_size * @sizeOf(f32));
+                arena.conv_states[bank][v][3] = bump(&cursor, 3 * Arch.hidden_size * @sizeOf(f32));
+            }
         }
         arena.conv_states_all = .{ .offset = conv_start, .len = cursor - conv_start };
 
@@ -557,7 +580,6 @@ pub const StateArena = struct {
             arena.verify_windows[v][2] = bump(&cursor, (max_verify_rows + 3) * Arch.hidden_size * @sizeOf(f32));
             arena.verify_windows[v][3] = bump(&cursor, (max_verify_rows + 3) * Arch.hidden_size * @sizeOf(f32));
         }
-        arena.prefill_conv_window = bump(&cursor, (max_batch + 3) * Arch.hidden_size * @sizeOf(f32));
 
         const H = Arch.hidden_size;
         arena.token_ids = bump(&cursor, max_batch * @sizeOf(i32));
@@ -578,8 +600,6 @@ pub const StateArena = struct {
         arena.xk_bf16 = bump(&cursor, max_batch * H * 2);
         arena.xv_bf16 = bump(&cursor, max_batch * H * 2);
         arena.in_proj_buf = bump(&cursor, max_batch * Arch.sliding_in_proj_out * 2);
-        arena.q_slice_buf = bump(&cursor, max_batch * Arch.dq * 2);
-        arena.tail_slice_buf = bump(&cursor, max_batch * 3480 * 2);
         arena.k_proj_buf = bump(&cursor, max_batch * Arch.full_kv_proj_out * 2);
         arena.v_proj_buf = bump(&cursor, max_batch * Arch.full_kv_proj_out * 2);
         arena.k_conv_out = bump(&cursor, max_batch * Arch.dkv * 2);
@@ -587,16 +607,19 @@ pub const StateArena = struct {
         arena.q_prep = bump(&cursor, max_batch * Arch.dq * 2);
         arena.r_prep = bump(&cursor, max_batch * Arch.dr * 2);
         arena.attn_out = bump(&cursor, max_batch * Arch.dq * 2);
+        arena.attn_part_o = bump(&cursor, max_splitk_rows * Arch.n_heads * 32 * Arch.head_dim * @sizeOf(f32));
+        arena.attn_part_ml = bump(&cursor, max_splitk_rows * Arch.n_heads * 32 * 2 * @sizeOf(f32));
         arena.o_out = bump(&cursor, max_batch * H * 2);
         arena.residual_f32 = bump(&cursor, max_batch * H * @sizeOf(f32));
         arena.router_logits = bump(&cursor, max_batch * Arch.n_experts * @sizeOf(f32));
         arena.topk_idx = bump(&cursor, max_batch * Arch.top_k * @sizeOf(u32));
         arena.topk_weights = bump(&cursor, max_batch * Arch.top_k * @sizeOf(f32));
-        arena.moe_expert_counts = bump(&cursor, Arch.n_experts * @sizeOf(u32));
-        arena.moe_expert_buckets = bump(&cursor, Arch.n_experts * max_batch * @sizeOf(u32));
+        arena.moe_tile_count = bump(&cursor, 4 * @sizeOf(u32));
+        arena.moe_tiles = bump(&cursor, 1024 * 4 * @sizeOf(u32));
+        arena.moe_rmap = bump(&cursor, max_batch * Arch.top_k * @sizeOf(u32));
         arena.moe_act = bump(&cursor, max_batch * Arch.top_k * Arch.intermediate_size * 2);
         arena.moe_slot_out = bump(&cursor, max_batch * Arch.top_k * H * 2);
-        arena.mlp_out_f32 = bump(&cursor, max_batch * H * @sizeOf(f32));
+        arena.mlp_out_f32 = bump(&cursor, max_verify_rows * H * @sizeOf(f32));
         arena.logits_raw_bf16 = bump(&cursor, max_logits_rows * Arch.vocab_size * 2);
         arena.logits_f32 = bump(&cursor, max_logits_rows * Arch.vocab_size * @sizeOf(f32));
         arena.out_tokens = bump(&cursor, max_logits_rows * @sizeOf(u32));
@@ -777,6 +800,7 @@ pub const Engine = struct {
     schedule: [Arch.num_visits]Arch.Visit,
 
     seq_len: u32 = 0,
+    conv_bank: u1 = 0,
     dspark_ctx_total: u32 = 0,
     pending_dspark_offset: usize = 0,
     pending_dspark_rows: u32 = 0,
@@ -825,6 +849,7 @@ pub const Engine = struct {
 
     pub fn resetState(self: *Engine) void {
         self.seq_len = 0;
+        self.conv_bank = 0;
         self.dspark_ctx_total = 0;
         self.pending_dspark_offset = 0;
         self.pending_dspark_rows = 0;
@@ -929,26 +954,46 @@ pub const Engine = struct {
             c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.qmm, gx, 1, 1, 128, 1, 1);
         } else {
             const gx = (ql.out_dim + 63) / 64;
-            const gy = (rows + 31) / 32;
+            const bm: u32 = if (rows >= 64) 64 else 32;
+            const gy = (rows + bm - 1) / bm;
             c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.qmm, gx, gy, 1, 128, 1, 1);
         }
     }
 
-    fn sliceQuantLinearRows(ql: QuantLinearRef, row_start: u32, row_count: u32) QuantLinearRef {
-        std.debug.assert(ql.mode == .affine_q8_gs64);
-        const in_dim: usize = ql.in_dim;
-        const w_row_bytes: usize = (in_dim / 4) * @sizeOf(u32);
-        const sb_row_bytes: usize = (in_dim / 64) * @sizeOf(u16);
-        const rs: usize = row_start;
-        const rc: usize = row_count;
-        return .{
-            .mode = ql.mode,
-            .out_dim = row_count,
-            .in_dim = ql.in_dim,
-            .weight = .{ .offset = ql.weight.offset + rs * w_row_bytes, .len = rc * w_row_bytes },
-            .scales = .{ .offset = ql.scales.offset + rs * sb_row_bytes, .len = rc * sb_row_bytes },
-            .biases = .{ .offset = ql.biases.offset + rs * sb_row_bytes, .len = rc * sb_row_bytes },
-        };
+    fn dispatchQmmQkvNax(self: *const Engine, lw: *const LayerWeights, rows: u32, variant: u32) void {
+        self.setABuf(self.arena.xq_bf16, 0);
+        self.setABuf(self.arena.xk_bf16, 1);
+        self.setABuf(self.arena.xv_bf16, 2);
+        if (variant == 1) {
+            self.setWBuf(lw.in_proj.weight, 3);
+            self.setWBuf(lw.in_proj.scales, 4);
+            self.setWBuf(lw.in_proj.biases, 5);
+            c.ink_metal_set_buf(self.ctx, null, 0, 6);
+            c.ink_metal_set_buf(self.ctx, null, 0, 7);
+            c.ink_metal_set_buf(self.ctx, null, 0, 8);
+            c.ink_metal_set_buf(self.ctx, null, 0, 9);
+            c.ink_metal_set_buf(self.ctx, null, 0, 10);
+            c.ink_metal_set_buf(self.ctx, null, 0, 11);
+        } else {
+            self.setWBuf(lw.q_proj.weight, 3);
+            self.setWBuf(lw.q_proj.scales, 4);
+            self.setWBuf(lw.q_proj.biases, 5);
+            self.setWBuf(lw.k_proj.weight, 6);
+            self.setWBuf(lw.k_proj.scales, 7);
+            self.setWBuf(lw.k_proj.biases, 8);
+            self.setWBuf(lw.v_proj.weight, 9);
+            self.setWBuf(lw.v_proj.scales, 10);
+            self.setWBuf(lw.v_proj.biases, 11);
+        }
+        self.setABuf(self.arena.in_proj_buf, 12);
+        self.setABuf(self.arena.k_proj_buf, 13);
+        self.setABuf(self.arena.v_proj_buf, 14);
+        const fqp = InkFusedQkvGemmParams{ .rows = rows, .variant = variant };
+        self.setBytes(InkFusedQkvGemmParams, &fqp, 15);
+        const gx: u32 = if (variant == 1) 135 else 137;
+        const bm: u32 = if (rows >= 64) 64 else 32;
+        const gy = (rows + bm - 1) / bm;
+        c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.qmm_qkv_nax, gx, gy, 1, 128, 1, 1);
     }
 
     fn dispatchDualKvConv(
@@ -965,13 +1010,15 @@ pub const Engine = struct {
         k_in_offset: u32,
         v_in_offset: u32,
     ) void {
+        const cur_bank: usize = self.conv_bank;
+        const nxt_bank: usize = self.conv_bank ^ 1;
         if (rows <= 16) {
             c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, k_in_off, 0);
             c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, v_in_off, 1);
             self.setWBuf(k_w, 2);
             self.setWBuf(v_w, 3);
-            self.setABuf(self.arena.conv_states[visit_idx][0], 4);
-            self.setABuf(self.arena.conv_states[visit_idx][1], 5);
+            self.setABuf(self.arena.conv_states[cur_bank][visit_idx][0], 4);
+            self.setABuf(self.arena.conv_states[cur_bank][visit_idx][1], 5);
             self.setABuf(self.arena.k_conv_out, 6);
             self.setABuf(self.arena.v_conv_out, 7);
             const save: u32 = if (save_window and rows <= StateArena.max_verify_rows) 1 else 0;
@@ -993,60 +1040,30 @@ pub const Engine = struct {
             };
             self.setBytes(InkDualKvConvParams, &dp, 10);
             c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.kv_conv_fused, 8, 1, 1, 256, 1, 1);
-        } else if (!is_dynamic) {
-            self.dispatchShortConv(
-                k_in_off,
-                false,
-                k_w,
-                self.arena.conv_states[visit_idx][0],
-                null,
-                false,
-                self.arena.k_conv_out.offset,
-                false,
-                self.arena.verify_windows[visit_idx][0],
-                false,
-                rows,
-                Arch.dkv,
-                in_stride,
-                k_in_offset,
-            );
-            self.dispatchShortConv(
-                v_in_off,
-                false,
-                v_w,
-                self.arena.conv_states[visit_idx][1],
-                null,
-                false,
-                self.arena.v_conv_out.offset,
-                true,
-                self.arena.verify_windows[visit_idx][1],
-                false,
-                rows,
-                Arch.dkv,
-                in_stride,
-                v_in_offset,
-            );
         } else {
-            self.dispatchDynamicConv(
-                k_in_off,
-                k_w,
-                self.arena.conv_states[visit_idx][0],
-                self.arena.k_conv_out.offset,
-                false,
-                self.arena.verify_windows[visit_idx][0],
-                false,
-                rows,
-            );
-            self.dispatchDynamicConv(
-                v_in_off,
-                v_w,
-                self.arena.conv_states[visit_idx][1],
-                self.arena.v_conv_out.offset,
-                true,
-                self.arena.verify_windows[visit_idx][1],
-                false,
-                rows,
-            );
+            const strip: u32 = if (rows <= 512) 32 else 64;
+            const num_strips: u32 = (rows + strip - 1) / strip;
+            c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, k_in_off, 0);
+            c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, v_in_off, 1);
+            self.setWBuf(k_w, 2);
+            self.setWBuf(v_w, 3);
+            self.setABuf(self.arena.conv_states[cur_bank][visit_idx][0], 4);
+            self.setABuf(self.arena.conv_states[cur_bank][visit_idx][1], 5);
+            self.setABuf(self.arena.conv_states[nxt_bank][visit_idx][0], 6);
+            self.setABuf(self.arena.conv_states[nxt_bank][visit_idx][1], 7);
+            self.setABuf(self.arena.k_conv_out, 8);
+            self.setABuf(self.arena.v_conv_out, 9);
+            const dp = InkDualKvConvParams{
+                .rows = rows,
+                .is_dynamic = if (is_dynamic) 1 else 0,
+                .save_window = 0,
+                .in_stride = in_stride,
+                .k_in_offset = k_in_offset,
+                .v_in_offset = v_in_offset,
+                .scale = if (is_dynamic) Arch.dconv_scale else Arch.sconv_scale,
+            };
+            self.setBytes(InkDualKvConvParams, &dp, 10);
+            c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.dual_kv_conv_strip, 4, num_strips, 2, 64, 1, 1);
         }
     }
 
@@ -1055,7 +1072,8 @@ pub const Engine = struct {
         x_off: usize,
         x_is_f32: bool,
         conv_w: BufRef,
-        state_ref: BufRef,
+        state_in_ref: BufRef,
+        state_out_ref: BufRef,
         res_off: ?usize,
         res_is_f32: bool,
         out_off: usize,
@@ -1081,11 +1099,11 @@ pub const Engine = struct {
             ._pad1 = if (x_is_f32) 1 else 0,
         };
 
-        const kernel_id = if (x_is_f32) self.kernels.short_conv_f32 else self.kernels.short_conv;
         if (rows <= 16) {
+            const kernel_id = if (x_is_f32) self.kernels.short_conv_f32 else self.kernels.short_conv;
             c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, x_off, 0);
             self.setWBuf(conv_w, 1);
-            self.setABuf(state_ref, 2);
+            self.setABuf(state_in_ref, 2);
             if (res_off) |ro| {
                 c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, ro, 3);
             } else {
@@ -1100,81 +1118,21 @@ pub const Engine = struct {
             self.setBytes(InkConvParams, &p, 6);
             c.ink_metal_dispatch_threadgroups(self.ctx, kernel_id, cx_tgs, 1, 1, 256, 1, 1);
         } else {
-            c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, x_off, 0);
-            self.setABuf(state_ref, 1);
-            self.setABuf(self.arena.prefill_conv_window, 2);
-            self.setBytes(InkConvParams, &p, 3);
-            c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.window_pack, cx_tgs, rows + 3, 1, 256, 1, 1);
-
+            std.debug.assert(!x_is_f32);
+            const strip: u32 = if (rows <= 512) 32 else 64;
+            const num_strips: u32 = (rows + strip - 1) / strip;
             c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, x_off, 0);
             self.setWBuf(conv_w, 1);
-            self.setABuf(state_ref, 2);
+            self.setABuf(state_in_ref, 2);
+            self.setABuf(state_out_ref, 3);
             if (res_off) |ro| {
-                c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, ro, 3);
+                c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, ro, 4);
             } else {
-                c.ink_metal_set_buf(self.ctx, null, 0, 3);
+                c.ink_metal_set_buf(self.ctx, null, 0, 4);
             }
-            c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, out_off, 4);
-            self.setABuf(self.arena.prefill_conv_window, 5);
+            c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, out_off, 5);
             self.setBytes(InkConvParams, &p, 6);
-            c.ink_metal_dispatch_threadgroups(self.ctx, kernel_id, cx_tgs, rows, 1, 256, 1, 1);
-        }
-    }
-
-    fn dispatchDynamicConv(
-        self: *const Engine,
-        x_off: usize,
-        static_w: BufRef,
-        state_ref: BufRef,
-        out_off: usize,
-        out_is_f32: bool,
-        verify_win_ref: BufRef,
-        save_window: bool,
-        rows: u32,
-    ) void {
-        const channels: u32 = Arch.dkv;
-        const cx_tgs = (channels + 255) / 256;
-        const p = InkConvParams{
-            .rows = rows,
-            .channels = channels,
-            .scale = Arch.dconv_scale,
-            .has_residual = 0,
-            .out_is_f32 = if (out_is_f32) 1 else 0,
-            .save_window = if (save_window and rows <= StateArena.max_verify_rows) 1 else 0,
-            .n_heads = Arch.n_kv_heads,
-            .in_stride = Arch.full_kv_proj_out,
-            .in_offset = 0,
-            .dyn_offset = Arch.dkv,
-        };
-
-        if (rows <= 16) {
-            c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, x_off, 0);
-            self.setWBuf(static_w, 1);
-            self.setABuf(state_ref, 2);
-            c.ink_metal_set_buf(self.ctx, null, 0, 3);
-            c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, out_off, 4);
-            if (p.save_window != 0) {
-                self.setABuf(verify_win_ref, 5);
-            } else {
-                c.ink_metal_set_buf(self.ctx, null, 0, 5);
-            }
-            self.setBytes(InkConvParams, &p, 6);
-            c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.dynamic_conv, cx_tgs, 1, 1, 256, 1, 1);
-        } else {
-            c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, x_off, 0);
-            self.setABuf(state_ref, 1);
-            self.setABuf(self.arena.prefill_conv_window, 2);
-            self.setBytes(InkConvParams, &p, 3);
-            c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.window_pack, cx_tgs, rows + 3, 1, 256, 1, 1);
-
-            c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, x_off, 0);
-            self.setWBuf(static_w, 1);
-            self.setABuf(state_ref, 2);
-            c.ink_metal_set_buf(self.ctx, null, 0, 3);
-            c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, out_off, 4);
-            self.setABuf(self.arena.prefill_conv_window, 5);
-            self.setBytes(InkConvParams, &p, 6);
-            c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.dynamic_conv, cx_tgs, rows, 1, 256, 1, 1);
+            c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.short_conv_strip, cx_tgs, num_strips, 1, 64, 1, 1);
         }
     }
 
@@ -1235,10 +1193,10 @@ pub const Engine = struct {
         if (rows <= 8) {
             c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.loop_gate_down_64core, 16, rows * count, 1, 256, 1, 1);
         } else {
-            c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.loop_gate_down_64core, 2, (rows + 31) / 32, count, 128, 1, 1);
+            c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.loop_gate_down_64core, 2, (rows + 15) / 16, count, 32, 1, 1);
         }
 
-        // 3. 64-Core Coalesced Up (Gain+Forget) + Gated Mix (rows <= 8) OR Tensor-Unit GEMM (rows > 8)
+        // 3. 64-Core Coalesced Up (Gain+Forget) + Gated Mix (rows <= 8) OR Metal 4 NAX (rows > 8)
         self.setABuf(self.arena.mix_f32, 0);
         self.setABuf(self.arena.messages_f32, 1);
         self.setABuf(self.arena.loop_part_f32, 2);
@@ -1249,7 +1207,7 @@ pub const Engine = struct {
         if (rows <= 8) {
             c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.loop_gate_up_64core, 36, rows * count, 1, 256, 1, 1);
         } else {
-            c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.loop_gate_up_64core, 72, (rows + 31) / 32, count, 128, 1, 1);
+            c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.loop_gate_up_64core, 72, (rows + 31) / 32, count, 64, 1, 1);
         }
 
         // 4. SLC-Hot RMSNorm -> out_0, out_1, out_2 BF16
@@ -1262,6 +1220,67 @@ pub const Engine = struct {
         self.setABuf(out_2, 6);
         self.setBytes(InkLoopGateParams, &lgp, 7);
         c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.rms_norm_gated_bf16, rows, count, 1, 256, 1, 1);
+    }
+
+    fn dispatchBandedAttention(
+        self: *Engine,
+        rel_proj: BufRef,
+        gate_src_off: usize,
+        k_cache_ref: BufRef,
+        v_cache_ref: BufRef,
+        kv_sc_ref: BufRef,
+        rows: u32,
+        total_seq: u32,
+        kv_cap: u32,
+        is_sliding: bool,
+        gate_stride: u32,
+        gate_offset: u32,
+        sink_offset: u32,
+    ) void {
+        self.setABuf(self.arena.q_prep, 0);
+        self.setABuf(self.arena.r_prep, 1);
+        self.setWBuf(rel_proj, 2);
+        c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, gate_src_off, 3);
+        self.setABuf(k_cache_ref, 4);
+        self.setABuf(v_cache_ref, 5);
+        self.setABuf(kv_sc_ref, 6);
+        self.setABuf(self.arena.attn_out, 7);
+
+        var atp = InkAttnParams{
+            .rows = rows,
+            .total_seq = total_seq,
+            .kv_cap = kv_cap,
+            .is_sliding = if (is_sliding) 1 else 0,
+            .gate_stride = gate_stride,
+            .gate_offset = gate_offset,
+            .sink_offset = sink_offset,
+            .kv_mode = @intFromEnum(self.arena.kv_mode),
+        };
+
+        if (rows >= self.config.flash_prefill_min_rows) {
+            self.setBytes(InkAttnParams, &atp, 8);
+            const attn_k = if (self.arena.kv_mode == .bf16) self.kernels.relattn_nax_bf16 else self.kernels.relattn_nax_qkv;
+            c.ink_metal_dispatch_threadgroups(self.ctx, attn_k, (rows + 63) / 64, 24, 1, 128, 1, 1);
+        } else if (rows <= StateArena.max_splitk_rows) {
+            const max_n_keys: u32 = if (is_sliding) @min(@as(u32, 1024), total_seq) else total_seq;
+            const grid_splits: u32 = @min(@as(u32, 32), (max_n_keys + 63) >> 6);
+            atp._pad0 = if (grid_splits == 1) 1 else 0;
+            self.setABuf(self.arena.attn_part_o, 8);
+            self.setABuf(self.arena.attn_part_ml, 9);
+            self.setBytes(InkAttnParams, &atp, 10);
+            c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.relslots_splitk, grid_splits, 8, rows, 128, 1, 1);
+            if (grid_splits > 1) {
+                self.setABuf(self.arena.attn_part_o, 0);
+                self.setABuf(self.arena.attn_part_ml, 1);
+                c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, gate_src_off, 2);
+                self.setABuf(self.arena.attn_out, 3);
+                self.setBytes(InkAttnParams, &atp, 4);
+                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.relslots_combine, 24, rows, 1, 32, 1, 1);
+            }
+        } else {
+            self.setBytes(InkAttnParams, &atp, 8);
+            c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.banded_attention, 24, rows, 1, 512, 1, 1);
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -1456,20 +1475,7 @@ pub const Engine = struct {
                         self.setBytes(InkFusedQkvGemmParams, &fqp, 15);
                         c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.qmm_qkv_fused, 538, 1, 1, 128, 1, 1);
                     } else {
-                        const q_sl = sliceQuantLinearRows(lw.in_proj, 0, 3072);
-                        const k_sl = sliceQuantLinearRows(lw.in_proj, 3072, 1024);
-                        const v_sl = sliceQuantLinearRows(lw.in_proj, 4096, 1024);
-                        const t_sl = sliceQuantLinearRows(lw.in_proj, 5120, 3480);
-                        self.dispatchQmm(self.arena.xq_bf16.offset, q_sl, self.arena.q_slice_buf.offset, rows);
-                        self.dispatchQmm(self.arena.xq_bf16.offset, t_sl, self.arena.tail_slice_buf.offset, rows);
-                        self.setABuf(self.arena.q_slice_buf, 0);
-                        self.setABuf(self.arena.tail_slice_buf, 1);
-                        self.setABuf(self.arena.in_proj_buf, 2);
-                        const cp = InkConcat2dParams{ .rows = rows, .cols_a = 3072, .cols_b = 3480 };
-                        self.setBytes(InkConcat2dParams, &cp, 3);
-                        c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.concat_2d_bf16, (6552 + 255) / 256, rows, 1, 256, 1, 1);
-                        self.dispatchQmm(self.arena.xk_bf16.offset, k_sl, self.arena.k_proj_buf.offset, rows);
-                        self.dispatchQmm(self.arena.xv_bf16.offset, v_sl, self.arena.v_proj_buf.offset, rows);
+                        self.dispatchQmmQkvNax(lw, rows, 1);
                     }
 
                     self.dispatchDualKvConv(
@@ -1516,9 +1522,7 @@ pub const Engine = struct {
                     self.setBytes(InkFusedQkvGemmParams, &fqp, 15);
                     c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.qmm_qkv_fused, 542, 1, 1, 128, 1, 1);
                 } else {
-                    self.dispatchQmm(self.arena.xq_bf16.offset, lw.q_proj, self.arena.in_proj_buf.offset, rows);
-                    self.dispatchQmm(self.arena.xk_bf16.offset, lw.k_proj, self.arena.k_proj_buf.offset, rows);
-                    self.dispatchQmm(self.arena.xv_bf16.offset, lw.v_proj, self.arena.v_proj_buf.offset, rows);
+                    self.dispatchQmmQkvNax(lw, rows, 0);
                 }
 
                 self.dispatchDualKvConv(
@@ -1575,43 +1579,36 @@ pub const Engine = struct {
             c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.qkv_prep, 3, rows, 1, 256, 1, 1);
 
             // Banded Sink Attention + Sigmoid Gate
-            self.setABuf(self.arena.q_prep, 0);
-            self.setABuf(self.arena.r_prep, 1);
-            self.setWBuf(lw.rel_proj, 2);
-            c.ink_metal_set_buf(self.ctx, self.arena.metal_buf, gate_src_off, 3);
-            self.setABuf(k_cache_ref, 4);
-            self.setABuf(v_cache_ref, 5);
-            self.setABuf(kv_sc_ref, 6);
-            self.setABuf(self.arena.attn_out, 7);
-            const atp = InkAttnParams{
-                .rows = rows,
-                .total_seq = pos_before + rows,
-                .kv_cap = kv_cap,
-                .is_sliding = if (vis.is_sliding) 1 else 0,
-                .gate_stride = gate_stride,
-                .gate_offset = gate_offset,
-                .sink_offset = sink_offset,
-                .kv_mode = @intFromEnum(self.arena.kv_mode),
-            };
-            self.setBytes(InkAttnParams, &atp, 8);
-            if (rows >= self.config.flash_prefill_min_rows and rows != 24) {
-                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.banded_attention, (rows + 31) / 32, 24, 1, 128, 1, 1);
-            } else {
-                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.banded_attention, 24, rows, 1, 512, 1, 1);
-            }
+            self.dispatchBandedAttention(
+                lw.rel_proj,
+                gate_src_off,
+                k_cache_ref,
+                v_cache_ref,
+                kv_sc_ref,
+                rows,
+                pos_before + rows,
+                kv_cap,
+                vis.is_sliding,
+                gate_stride,
+                gate_offset,
+                sink_offset,
+            );
 
             if (is_boundary) {
                 n_blocks += 1;
             }
 
-            // _post: o_proj -> attn_conv -> fused mlp_prep -> [64-core loop_gate] -> 32-core route -> MoE -> mlp_conv
+            // _post: o_proj -> attn_conv -> fused mlp_prep -> [64-core loop_gate] -> NAX/32-core route -> MoE -> mlp_conv
+            const cur_bank: usize = self.conv_bank;
+            const nxt_bank: usize = self.conv_bank ^ 1;
             self.dispatchQmm(self.arena.attn_out.offset, lw.o_proj, self.arena.o_out.offset, rows);
 
             self.dispatchShortConv(
                 self.arena.o_out.offset,
                 false,
                 lw.attn_conv,
-                self.arena.conv_states[visit_idx][2],
+                self.arena.conv_states[cur_bank][visit_idx][2],
+                self.arena.conv_states[nxt_bank][visit_idx][2],
                 if (is_boundary) null else self.arena.h_buf.offset,
                 false,
                 self.arena.residual_f32.offset,
@@ -1668,7 +1665,7 @@ pub const Engine = struct {
                 );
             }
 
-            // MoE: 32-core parallel router -> Decode/Verify (rows <= 8) vs Expert-Bucketed Tensor-Unit Prefill (rows > 8)!
+            // MoE: 32-core parallel router (rows <= 8) / Metal 4 NAX router (rows > 8) -> Decode/Verify vs NAX Prefill!
             const moe_p = InkMoeParams{
                 .rows = rows,
                 .mode = @intFromEnum(lw.w13.mode),
@@ -1678,7 +1675,11 @@ pub const Engine = struct {
             self.setWBuf(lw.router_weight, 1);
             self.setABuf(self.arena.router_logits, 2);
             self.setBytes(InkMoeParams, &moe_p, 3);
-            c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_route_logits, 32, rows, 1, 128, 1, 1);
+            if (rows <= 8) {
+                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_route_logits, 32, rows, 1, 128, 1, 1);
+            } else {
+                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_route_logits_nax, 4, (rows + 31) / 32, 1, 64, 1, 1);
+            }
 
             self.setABuf(self.arena.router_logits, 0);
             self.setWBuf(lw.router_bias, 1);
@@ -1709,59 +1710,85 @@ pub const Engine = struct {
                 self.setBytes(InkMoeParams, &moe_p, 8);
                 c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_w2_reduce, 72, rows, 1, 128, 1, 1);
             } else {
-                const max_tiles: u32 = 128 + ((rows * @as(u32, Arch.top_k)) >> 5);
+                const tile_bm: u32 = if (rows >= 768) 64 else 32;
+                const max_tiles: u32 = 128 + ((rows * @as(u32, Arch.top_k)) / tile_bm);
+                var moe_tile_p = moe_p;
+                moe_tile_p._pad1 = tile_bm;
+
                 self.setABuf(self.arena.topk_idx, 0);
-                self.setABuf(self.arena.moe_expert_counts, 1);
-                self.setABuf(self.arena.moe_expert_buckets, 2);
-                self.setBytes(InkMoeParams, &moe_p, 3);
-                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_build_buckets, 128, 1, 1, 32, 1, 1);
+                self.setABuf(self.arena.moe_tile_count, 1);
+                self.setABuf(self.arena.moe_tiles, 2);
+                self.setABuf(self.arena.moe_rmap, 3);
+                self.setBytes(InkMoeParams, &moe_tile_p, 4);
+                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_build_tiles, 1, 1, 1, 256, 1, 1);
 
                 self.setABuf(self.arena.xq_bf16, 0);
-                self.setABuf(self.arena.moe_expert_counts, 1);
-                self.setABuf(self.arena.moe_expert_buckets, 2);
-                self.setWBuf(lw.w13.weight, 3);
-                self.setWBuf(lw.w13.scales, 4);
-                self.setWBuf(lw.w13.biases, 5);
-                self.setWBuf(lw.w13.global_scale, 6);
-                self.setABuf(self.arena.moe_act, 7);
-                self.setBytes(InkMoeParams, &moe_p, 8);
+                self.setABuf(self.arena.moe_tile_count, 1);
+                self.setABuf(self.arena.moe_tiles, 2);
+                self.setABuf(self.arena.moe_rmap, 3);
+                self.setWBuf(lw.w13.weight, 4);
+                self.setWBuf(lw.w13.scales, 5);
+                self.setWBuf(lw.w13.biases, 6);
+                self.setWBuf(lw.w13.global_scale, 7);
+                self.setABuf(self.arena.moe_act, 8);
+                self.setBytes(InkMoeParams, &moe_tile_p, 9);
                 c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_w13_prefill, 36, max_tiles, 1, 128, 1, 1);
 
                 self.setABuf(self.arena.moe_act, 0);
-                self.setABuf(self.arena.moe_expert_counts, 1);
-                self.setABuf(self.arena.moe_expert_buckets, 2);
-                self.setWBuf(lw.w2.weight, 3);
-                self.setWBuf(lw.w2.scales, 4);
-                self.setWBuf(lw.w2.biases, 5);
-                self.setABuf(self.arena.moe_slot_out, 6);
-                self.setBytes(InkMoeParams, &moe_p, 7);
+                self.setABuf(self.arena.moe_tile_count, 1);
+                self.setABuf(self.arena.moe_tiles, 2);
+                self.setABuf(self.arena.moe_rmap, 3);
+                self.setWBuf(lw.w2.weight, 4);
+                self.setWBuf(lw.w2.scales, 5);
+                self.setWBuf(lw.w2.biases, 6);
+                self.setABuf(self.arena.moe_slot_out, 7);
+                self.setBytes(InkMoeParams, &moe_tile_p, 8);
                 c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_w2_prefill, 36, max_tiles, 1, 128, 1, 1);
 
-                self.setABuf(self.arena.moe_slot_out, 0);
-                self.setABuf(self.arena.topk_idx, 1);
-                self.setABuf(self.arena.topk_weights, 2);
-                self.setWBuf(lw.w2.global_scale, 3);
-                self.setABuf(self.arena.mlp_out_f32, 4);
-                self.setBytes(InkMoeParams, &moe_p, 5);
-                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_sum_slots, 9, rows, 1, 256, 1, 1);
+                if (rows <= 16) {
+                    self.setABuf(self.arena.moe_slot_out, 0);
+                    self.setABuf(self.arena.topk_idx, 1);
+                    self.setABuf(self.arena.topk_weights, 2);
+                    self.setWBuf(lw.w2.global_scale, 3);
+                    self.setABuf(self.arena.mlp_out_f32, 4);
+                    self.setBytes(InkMoeParams, &moe_tile_p, 5);
+                    c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_sum_slots, 9, rows, 1, 256, 1, 1);
+                } else {
+                    const strip: u32 = if (rows <= 512) 32 else 64;
+                    const num_strips: u32 = (rows + strip - 1) / strip;
+                    self.setABuf(self.arena.moe_slot_out, 0);
+                    self.setABuf(self.arena.topk_idx, 1);
+                    self.setABuf(self.arena.topk_weights, 2);
+                    self.setWBuf(lw.w2.global_scale, 3);
+                    self.setWBuf(lw.mlp_conv, 4);
+                    self.setABuf(self.arena.conv_states[cur_bank][visit_idx][3], 5);
+                    self.setABuf(self.arena.conv_states[nxt_bank][visit_idx][3], 6);
+                    self.setABuf(self.arena.residual_f32, 7);
+                    self.setABuf(self.arena.h_buf, 8);
+                    self.setBytes(InkMoeParams, &moe_tile_p, 9);
+                    c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_sum_conv_strip, 9, num_strips, 1, 64, 1, 1);
+                }
             }
 
-            self.dispatchShortConv(
-                self.arena.mlp_out_f32.offset,
-                true,
-                lw.mlp_conv,
-                self.arena.conv_states[visit_idx][3],
-                self.arena.residual_f32.offset,
-                true,
-                self.arena.h_buf.offset,
-                false,
-                self.arena.verify_windows[visit_idx][3],
-                opts.save_verify_windows,
-                rows,
-                Arch.hidden_size,
-                Arch.hidden_size,
-                0,
-            );
+            if (rows <= 16) {
+                self.dispatchShortConv(
+                    self.arena.mlp_out_f32.offset,
+                    true,
+                    lw.mlp_conv,
+                    self.arena.conv_states[cur_bank][visit_idx][3],
+                    self.arena.conv_states[nxt_bank][visit_idx][3],
+                    self.arena.residual_f32.offset,
+                    true,
+                    self.arena.h_buf.offset,
+                    false,
+                    self.arena.verify_windows[visit_idx][3],
+                    opts.save_verify_windows,
+                    rows,
+                    Arch.hidden_size,
+                    Arch.hidden_size,
+                    0,
+                );
+            }
         }
 
         // 3. Final Attention-Residual Mix + Final RMSNorm (fused 1-dispatch!)
@@ -1823,6 +1850,7 @@ pub const Engine = struct {
         }
 
         self.seq_len = pos_before + rows;
+        if (rows > 16) self.conv_bank ^= 1;
     }
 
     pub fn forwardStep(self: *Engine, tokens: []const u32, opts: ForwardOptions) !f64 {
@@ -1842,11 +1870,12 @@ pub const Engine = struct {
 
         const keep_offset: u32 = accepted + 1;
         c.ink_metal_begin(self.ctx, 0);
+        const cur_bank: usize = self.conv_bank;
         for (0..Arch.num_visits) |v| {
             const chs = [4]u32{ Arch.dkv, Arch.dkv, Arch.hidden_size, Arch.hidden_size };
             for (0..4) |slot| {
                 self.setABuf(self.arena.verify_windows[v][slot], 0);
-                self.setABuf(self.arena.conv_states[v][slot], 1);
+                self.setABuf(self.arena.conv_states[cur_bank][v][slot], 1);
                 const rp = InkConvRollbackParams{
                     .keep_offset = keep_offset,
                     .channels = chs[slot],
@@ -2144,7 +2173,12 @@ pub const Engine = struct {
     // ------------------------------------------------------------------------
 
     pub fn prefill(self: *Engine, prompt_ids: []const u32, use_dspark: bool) !u32 {
+        return self.prefillChunked(prompt_ids, use_dspark, StateArena.max_batch);
+    }
+
+    pub fn prefillChunked(self: *Engine, prompt_ids: []const u32, use_dspark: bool, max_chunk: usize) !u32 {
         if (prompt_ids.len == 0) return error.EmptyPrompt;
+        const effective_chunk = @max(@as(usize, 1), @min(max_chunk, StateArena.max_batch));
         self.resetState();
 
         const total = prompt_ids.len;
@@ -2153,7 +2187,7 @@ pub const Engine = struct {
 
         var offset: usize = 0;
         while (offset < total) {
-            const chunk_len = @min(StateArena.max_batch, total - offset);
+            const chunk_len = @min(effective_chunk, total - offset);
             const is_last = (offset + chunk_len == total);
             const chunk_end = offset + chunk_len;
             const chunk_has_dspark_ctx = dspark_active and (chunk_end > ctx_keep_start);
@@ -2396,27 +2430,31 @@ pub const Engine = struct {
         for (&dummy, 0..) |*v, i| v.* = @intCast(100 + (i % 1000));
         _ = try self.prefill(&dummy, draft_depth > 0);
 
-        var step_toks: [512]u32 = undefined;
+        var step_toks: [StateArena.max_batch]u32 = undefined;
         for (&step_toks, 0..) |*v, i| v.* = @intCast(500 + (i * 17) % 50000);
 
         const all_logits = (rows > 1) and (rows <= StateArena.max_logits_rows);
         const save_seq = self.seq_len;
+        const save_bank = self.conv_bank;
         _ = try self.forwardStep(step_toks[0..rows], .{
             .capture_dspark = draft_depth > 0,
             .need_logits = true,
             .all_rows_logits = all_logits,
         });
         self.seq_len = save_seq;
+        self.conv_bank = save_bank;
 
         var cb_times: [5]f64 = undefined;
         for (&cb_times) |*t| {
             self.seq_len = save_seq;
+            self.conv_bank = save_bank;
             t.* = try self.forwardStep(step_toks[0..rows], .{
                 .capture_dspark = draft_depth > 0,
                 .need_logits = true,
                 .all_rows_logits = all_logits,
             });
         }
+        self.conv_bank = save_bank;
         std.mem.sort(f64, &cb_times, {}, std.sort.asc(f64));
         prof.single_cb_total_ms = cb_times[2];
 
@@ -2452,9 +2490,9 @@ pub const Engine = struct {
         for (self.schedule) |vis| {
             const lw = &self.weights.layers[vis.layer_idx];
             if (vis.is_sliding) {
-                if (vis.loop_pass == 0 or rows > 8) {
+                if (vis.loop_pass == 0) {
                     self.dispatchQmm(self.arena.xq_bf16.offset, lw.in_proj, self.arena.in_proj_buf.offset, rows);
-                } else {
+                } else if (rows <= 8) {
                     self.setABuf(self.arena.xq_bf16, 0);
                     self.setABuf(self.arena.xk_bf16, 1);
                     self.setABuf(self.arena.xv_bf16, 2);
@@ -2473,6 +2511,8 @@ pub const Engine = struct {
                     const fqp = InkFusedQkvGemmParams{ .rows = rows, .variant = 1 };
                     self.setBytes(InkFusedQkvGemmParams, &fqp, 15);
                     c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.qmm_qkv_fused, 538, 1, 1, 128, 1, 1);
+                } else {
+                    self.dispatchQmmQkvNax(lw, rows, 1);
                 }
             } else if (rows <= 8) {
                 self.setABuf(self.arena.xq_bf16, 0);
@@ -2494,18 +2534,19 @@ pub const Engine = struct {
                 self.setBytes(InkFusedQkvGemmParams, &fqp, 15);
                 c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.qmm_qkv_fused, 542, 1, 1, 128, 1, 1);
             } else {
-                self.dispatchQmm(self.arena.xq_bf16.offset, lw.q_proj, self.arena.in_proj_buf.offset, rows);
-                self.dispatchQmm(self.arena.xk_bf16.offset, lw.k_proj, self.arena.k_proj_buf.offset, rows);
-                self.dispatchQmm(self.arena.xv_bf16.offset, lw.v_proj, self.arena.v_proj_buf.offset, rows);
+                self.dispatchQmmQkvNax(lw, rows, 0);
             }
             self.dispatchQmm(self.arena.attn_out.offset, lw.o_proj, self.arena.o_out.offset, rows);
         }
         prof.attn_qmm_ms = c.ink_metal_commit_wait(self.ctx);
 
+        const prof_tile_bm: u32 = if (rows >= 768) 64 else 32;
+        const prof_max_tiles: u32 = 128 + ((rows * 8) / prof_tile_bm);
+
         c.ink_metal_begin(self.ctx, 0);
         for (self.schedule) |vis| {
             const lw = &self.weights.layers[vis.layer_idx];
-            const mp = InkMoeParams{ .rows = rows, .mode = @intFromEnum(lw.w13.mode), ._pad0 = 1 };
+            const mp = InkMoeParams{ .rows = rows, .mode = @intFromEnum(lw.w13.mode), ._pad0 = 1, ._pad1 = prof_tile_bm };
             if (rows <= 8) {
                 self.setABuf(self.arena.xq_bf16, 0);
                 self.setABuf(self.arena.topk_idx, 1);
@@ -2517,23 +2558,24 @@ pub const Engine = struct {
                 self.setBytes(InkMoeParams, &mp, 7);
                 c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_w13_act, 36, rows * 8, 1, 256, 1, 1);
             } else {
-                const max_tiles: u32 = 128 + ((rows * 8) >> 5);
                 self.setABuf(self.arena.topk_idx, 0);
-                self.setABuf(self.arena.moe_expert_counts, 1);
-                self.setABuf(self.arena.moe_expert_buckets, 2);
-                self.setBytes(InkMoeParams, &mp, 3);
-                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_build_buckets, 128, 1, 1, 32, 1, 1);
+                self.setABuf(self.arena.moe_tile_count, 1);
+                self.setABuf(self.arena.moe_tiles, 2);
+                self.setABuf(self.arena.moe_rmap, 3);
+                self.setBytes(InkMoeParams, &mp, 4);
+                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_build_tiles, 1, 1, 1, 256, 1, 1);
 
                 self.setABuf(self.arena.xq_bf16, 0);
-                self.setABuf(self.arena.moe_expert_counts, 1);
-                self.setABuf(self.arena.moe_expert_buckets, 2);
-                self.setWBuf(lw.w13.weight, 3);
-                self.setWBuf(lw.w13.scales, 4);
-                self.setWBuf(lw.w13.biases, 5);
-                self.setWBuf(lw.w13.global_scale, 6);
-                self.setABuf(self.arena.moe_act, 7);
-                self.setBytes(InkMoeParams, &mp, 8);
-                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_w13_prefill, 36, max_tiles, 1, 128, 1, 1);
+                self.setABuf(self.arena.moe_tile_count, 1);
+                self.setABuf(self.arena.moe_tiles, 2);
+                self.setABuf(self.arena.moe_rmap, 3);
+                self.setWBuf(lw.w13.weight, 4);
+                self.setWBuf(lw.w13.scales, 5);
+                self.setWBuf(lw.w13.biases, 6);
+                self.setWBuf(lw.w13.global_scale, 7);
+                self.setABuf(self.arena.moe_act, 8);
+                self.setBytes(InkMoeParams, &mp, 9);
+                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_w13_prefill, 36, prof_max_tiles, 1, 128, 1, 1);
             }
         }
         prof.moe_w13_ms = c.ink_metal_commit_wait(self.ctx);
@@ -2541,7 +2583,7 @@ pub const Engine = struct {
         c.ink_metal_begin(self.ctx, 0);
         for (self.schedule) |vis| {
             const lw = &self.weights.layers[vis.layer_idx];
-            const mp = InkMoeParams{ .rows = rows, .mode = @intFromEnum(lw.w2.mode), ._pad0 = 1 };
+            const mp = InkMoeParams{ .rows = rows, .mode = @intFromEnum(lw.w2.mode), ._pad0 = 1, ._pad1 = prof_tile_bm };
             if (rows <= 8) {
                 self.setABuf(self.arena.moe_act, 0);
                 self.setABuf(self.arena.topk_idx, 1);
@@ -2554,24 +2596,26 @@ pub const Engine = struct {
                 self.setBytes(InkMoeParams, &mp, 8);
                 c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_w2_reduce, 72, rows, 1, 128, 1, 1);
             } else {
-                const max_tiles: u32 = 128 + ((rows * 8) >> 5);
                 self.setABuf(self.arena.moe_act, 0);
-                self.setABuf(self.arena.moe_expert_counts, 1);
-                self.setABuf(self.arena.moe_expert_buckets, 2);
-                self.setWBuf(lw.w2.weight, 3);
-                self.setWBuf(lw.w2.scales, 4);
-                self.setWBuf(lw.w2.biases, 5);
-                self.setABuf(self.arena.moe_slot_out, 6);
-                self.setBytes(InkMoeParams, &mp, 7);
-                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_w2_prefill, 36, max_tiles, 1, 128, 1, 1);
+                self.setABuf(self.arena.moe_tile_count, 1);
+                self.setABuf(self.arena.moe_tiles, 2);
+                self.setABuf(self.arena.moe_rmap, 3);
+                self.setWBuf(lw.w2.weight, 4);
+                self.setWBuf(lw.w2.scales, 5);
+                self.setWBuf(lw.w2.biases, 6);
+                self.setABuf(self.arena.moe_slot_out, 7);
+                self.setBytes(InkMoeParams, &mp, 8);
+                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_w2_prefill, 36, prof_max_tiles, 1, 128, 1, 1);
 
-                self.setABuf(self.arena.moe_slot_out, 0);
-                self.setABuf(self.arena.topk_idx, 1);
-                self.setABuf(self.arena.topk_weights, 2);
-                self.setWBuf(lw.w2.global_scale, 3);
-                self.setABuf(self.arena.mlp_out_f32, 4);
-                self.setBytes(InkMoeParams, &mp, 5);
-                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_sum_slots, 9, rows, 1, 256, 1, 1);
+                if (rows <= 16) {
+                    self.setABuf(self.arena.moe_slot_out, 0);
+                    self.setABuf(self.arena.topk_idx, 1);
+                    self.setABuf(self.arena.topk_weights, 2);
+                    self.setWBuf(lw.w2.global_scale, 3);
+                    self.setABuf(self.arena.mlp_out_f32, 4);
+                    self.setBytes(InkMoeParams, &mp, 5);
+                    c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_sum_slots, 9, rows, 1, 256, 1, 1);
+                }
             }
         }
         prof.moe_w2_ms = c.ink_metal_commit_wait(self.ctx);
@@ -2584,7 +2628,11 @@ pub const Engine = struct {
             self.setWBuf(lw.router_weight, 1);
             self.setABuf(self.arena.router_logits, 2);
             self.setBytes(InkMoeParams, &mp, 3);
-            c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_route_logits, 32, rows, 1, 128, 1, 1);
+            if (rows <= 8) {
+                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_route_logits, 32, rows, 1, 128, 1, 1);
+            } else {
+                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_route_logits_nax, 4, (rows + 31) / 32, 1, 64, 1, 1);
+            }
 
             self.setABuf(self.arena.router_logits, 0);
             self.setWBuf(lw.router_bias, 1);
@@ -2598,30 +2646,20 @@ pub const Engine = struct {
         const lw0 = &self.weights.layers[0];
         c.ink_metal_begin(self.ctx, 0);
         for (0..48) |_| {
-            self.setABuf(self.arena.q_prep, 0);
-            self.setABuf(self.arena.r_prep, 1);
-            self.setWBuf(lw0.rel_proj, 2);
-            self.setABuf(self.arena.in_proj_buf, 3);
-            self.setABuf(self.arena.slide_k[0], 4);
-            self.setABuf(self.arena.slide_v[0], 5);
-            self.setABuf(self.arena.slide_scales[0], 6);
-            self.setABuf(self.arena.attn_out, 7);
-            const atp = InkAttnParams{
-                .rows = rows,
-                .total_seq = save_seq + rows,
-                .kv_cap = StateArena.slide_cap,
-                .is_sliding = 1,
-                .gate_stride = 8600,
-                .gate_offset = 5504,
-                .sink_offset = 8576,
-                .kv_mode = @intFromEnum(self.arena.kv_mode),
-            };
-            self.setBytes(InkAttnParams, &atp, 8);
-            if (rows >= self.config.flash_prefill_min_rows and rows != 24) {
-                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.banded_attention, (rows + 31) / 32, 24, 1, 128, 1, 1);
-            } else {
-                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.banded_attention, 24, rows, 1, 512, 1, 1);
-            }
+            self.dispatchBandedAttention(
+                lw0.rel_proj,
+                self.arena.in_proj_buf.offset,
+                self.arena.slide_k[0],
+                self.arena.slide_v[0],
+                self.arena.slide_scales[0],
+                rows,
+                save_seq + rows,
+                StateArena.slide_cap,
+                true,
+                8600,
+                5504,
+                8576,
+            );
         }
         prof.banded_attn_ms = c.ink_metal_commit_wait(self.ctx);
 

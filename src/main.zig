@@ -23,6 +23,10 @@ const default_golden_dir = "tests";
 const default_ledger_path = "ledger.jsonl";
 
 fn resolveDefaultModelDir(buf: *[4096]u8) []const u8 {
+    if (getenv("INKMAX_MODEL_DIR")) |env_ptr| {
+        const env_dir = std.mem.span(env_ptr);
+        if (env_dir.len > 0) return env_dir;
+    }
     if (getenv("HOME")) |h_ptr| {
         const home = std.mem.span(h_ptr);
         if (std.fmt.bufPrint(buf, "{s}/{s}", .{ home, default_model_rel })) |s| {
@@ -363,6 +367,47 @@ fn runVerify(allocator: std.mem.Allocator, model_dir: []const u8, golden_dir: []
     );
     if (std.mem.indexOf(u8, needle_ans, "739284") == null) return error.NeedleRetrievalFailed;
     posix_io.printOut("[PASS] Long-context (>2K) Q4 KV full-attention passkey retrieval verified!\n\n", .{});
+
+    // ------------------------------------------------------------------------
+    // Check 4: >4,096-token Multi-Chunk Parity (chunk=512 vs chunk=2048)
+    //          Verifies slide_cap=4096 ring wrap, 2-bank conv_states, and relattn_nax Loop 1 far keys.
+    // ------------------------------------------------------------------------
+    var long_prompt: std.ArrayList(u8) = .empty;
+    defer long_prompt.deinit(allocator);
+    try long_prompt.appendSlice(
+        allocator,
+        "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Remember the archive checksum code: 582914.\n",
+    );
+    for (0..220) |_| {
+        try long_prompt.appendSlice(allocator, "Distractor log line: system telemetry nominal, all sensors green, packet checksum verified.\n");
+    }
+    try long_prompt.appendSlice(
+        allocator,
+        "What is the 6-digit archive checksum code? Reply with just the 6 digits.<|end_message|><|message_model|><|content_thinking|><|end_message|><|message_model|><|content_text|>",
+    );
+    const long_ids = try tok.encode(allocator, long_prompt.items);
+    defer allocator.free(long_ids);
+
+    const tok_c512 = try eng.prefillChunked(long_ids, false, 512);
+    const tok_c2048 = try eng.prefillChunked(long_ids, false, 2048);
+    var long_ans_ids: [8]u32 = undefined;
+    long_ans_ids[0] = tok_c2048;
+    var n_long: usize = 1;
+    var cur_t: u32 = tok_c2048;
+    while (n_long < long_ans_ids.len) : (n_long += 1) {
+        _ = try eng.forwardStep(&[_]u32{cur_t}, .{ .need_logits = true });
+        cur_t = eng.arena.slice(u32, eng.arena.out_tokens)[0];
+        long_ans_ids[n_long] = cur_t;
+    }
+    const long_ans = try tok.decode(allocator, long_ans_ids[0..n_long], true);
+    defer allocator.free(long_ans);
+    posix_io.printOut(
+        "       >4K Multi-Chunk Parity ({d} tok): chunk=512 tok={d} vs chunk=2048 tok={d} | ans=\"{s}\"\n",
+        .{ long_ids.len, tok_c512, tok_c2048, long_ans },
+    );
+    if (tok_c512 != tok_c2048) return error.MultiChunkParityMismatch;
+    if (std.mem.indexOf(u8, long_ans, "582914") == null) return error.LongNeedleRetrievalFailed;
+    posix_io.printOut("[PASS] >4K multi-chunk parity (chunk=512 == chunk=2048) & slide_cap wrap verified!\n\n", .{});
     posix_io.printOut("=== ALL VERIFICATION CHECKS PASSED ===\n", .{});
 }
 
@@ -388,7 +433,7 @@ fn runProfile(allocator: std.mem.Allocator, model_dir: []const u8) !void {
     posix_io.printOut("Rows | Total CB (ms) | Attn QMM | MoE W13 | MoE W2  | Router  | BandedAttn | LM Head | Norms+Conv+Gate | DSpark(d=7)\n", .{});
     posix_io.printOut("-----+---------------+----------+---------+---------+---------+------------+---------+-----------------+------------\n", .{});
 
-    const batch_sizes = [_]u32{ 1, 4, 8, 512 };
+    const batch_sizes = [_]u32{ 1, 4, 8, 512, 2048 };
     for (batch_sizes) |rows| {
         const p = try eng.profileStep(rows, if (rows == 1) 7 else 0);
         posix_io.printOut(
@@ -889,7 +934,7 @@ pub fn main(init: std.process.Init) !void {
     var model_dir: []const u8 = resolveDefaultModelDir(&default_model_buf);
     var golden_dir: []const u8 = default_golden_dir;
     var ledger_path: []const u8 = default_ledger_path;
-    var tag: []const u8 = "inkmax-v1";
+    var tag: []const u8 = "inkmax-v5";
     var prompt: []const u8 = "What is 17 * 23? Reply briefly.";
     var host: []const u8 = "127.0.0.1";
     var port: u16 = 8080;

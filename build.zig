@@ -3,6 +3,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const strip = b.option(bool, "strip", "Strip debug symbols and local paths") orelse (optimize != .debug);
 
     // Compile shaders/inkmax.metal -> zig-out/bin/inkmax.metallib via xcrun metal + metallib
     const compile_air = b.addSystemCommand(&.{
@@ -11,8 +12,8 @@ pub fn build(b: *std.Build) void {
         "macosx",
         "metal",
         "-O3",
-        "-std=metal3.2",
-        "-mmacosx-version-min=15.0",
+        "-std=metal4.0",
+        "-mmacosx-version-min=27.0",
         "-c",
     });
     compile_air.addFileArg(b.path("shaders/inkmax.metal"));
@@ -35,6 +36,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .link_libc = true,
     });
     root_mod.addIncludePath(b.path("src"));

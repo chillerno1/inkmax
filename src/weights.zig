@@ -241,7 +241,7 @@ pub const WeightPlan = struct {
         var cursor: usize = 0;
         var hasher = Fnv1a64.init();
         hasher.updateU64(0x494E4B4D41585F56); // "INKMAX_V"
-        hasher.updateU64(1); // layout schema version
+        hasher.updateU64(2); // layout schema version (v2: pre-transposed rel_proj [1024, 16] bf16)
 
         for (backbone_st.shards) |sh| {
             hasher.updateBytes(sh.path);
@@ -1239,6 +1239,21 @@ pub fn populateBufferFromPlan(
         const raw: []align(4) u8 = @alignCast(buf[ref.offset .. ref.offset + ref.len]);
         const f32s = std.mem.bytesAsSlice(f32, raw);
         @memset(f32s, 1.0);
+    }
+
+    // 2b. Pre-transpose each layer's rel_proj from [16, 1024] -> [1024, 16] BF16 for coalesced bfloat4 reads
+    for (plan.layers) |lw| {
+        if (lw.rel_proj.len == Arch.d_rel * Arch.rel_extent * 2) {
+            var tmp: [Arch.d_rel * Arch.rel_extent]u16 = undefined;
+            const raw: []align(2) u8 = @alignCast(buf[lw.rel_proj.offset .. lw.rel_proj.offset + lw.rel_proj.len]);
+            const dst = std.mem.bytesAsSlice(u16, raw);
+            @memcpy(&tmp, dst);
+            for (0..Arch.rel_extent) |d| {
+                for (0..Arch.d_rel) |i| {
+                    dst[d * Arch.d_rel + i] = tmp[i * Arch.rel_extent + d];
+                }
+            }
+        }
     }
 
     // 3. DSpark CPU Q8 quantizer (layers.0..2) + Pruned 32K Draft Vocab + Folded Markov projection
