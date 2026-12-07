@@ -287,7 +287,10 @@ pub const Kernels = struct {
     moe_route_logits: c_int,
     moe_route_select: c_int,
     moe_w13_act: c_int,
-    moe_w2_reduce: c_int,
+    moe_decode_map: c_int,
+    moe_w2_slot_affine: c_int,
+    moe_decode_sum_conv: c_int,
+    moe_w2_slot: c_int,
     logit_softcap: c_int,
     argmax_rows: c_int,
     logit_argmax_final: c_int,
@@ -367,7 +370,10 @@ pub const Kernels = struct {
             .moe_route_logits = try get(ctx, "ink_moe_route_logits"),
             .moe_route_select = try get(ctx, "ink_moe_route_select"),
             .moe_w13_act = try get(ctx, "ink_moe_w13_act"),
-            .moe_w2_reduce = try get(ctx, "ink_moe_w2_reduce"),
+            .moe_decode_map = try get(ctx, "ink_moe_decode_map"),
+            .moe_w2_slot_affine = try get(ctx, "ink_moe_w2_slot_affine"),
+            .moe_decode_sum_conv = try get(ctx, "ink_moe_decode_sum_conv"),
+            .moe_w2_slot = try get(ctx, "ink_moe_w2_slot"),
             .logit_softcap = try get(ctx, "ink_logit_softcap"),
             .argmax_rows = try get(ctx, "ink_argmax_rows"),
             .logit_argmax_final = try get(ctx, "ink_logit_argmax_final"),
@@ -1010,6 +1016,58 @@ pub const Engine = struct {
             const gy = (rows + bm - 1) / bm;
             c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.qmm, gx, gy, 1, 128, 1, 1);
         }
+    }
+
+    fn dispatchDecodeW13(self: *const Engine, lw: *const LayerWeights, mp: *const InkMoeParams) void {
+        // Reuse the prefill tile storage for up to 64 compact expert entries.
+        if (mp.rows > 1) {
+            self.setABuf(self.arena.topk_idx, 0);
+            self.setABuf(self.arena.moe_tiles, 1);
+            self.setBytes(InkMoeParams, mp, 2);
+            c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_decode_map, 1, 1, 1, 64, 1, 1);
+        }
+        self.setABuf(self.arena.xq_bf16, 0);
+        self.setABuf(self.arena.topk_idx, 1);
+        self.setWBuf(lw.w13.weight, 2);
+        self.setWBuf(lw.w13.scales, 3);
+        self.setWBuf(lw.w13.biases, 4);
+        self.setWBuf(lw.w13.global_scale, 5);
+        self.setABuf(self.arena.moe_act, 6);
+        self.setBytes(InkMoeParams, mp, 7);
+        self.setABuf(self.arena.moe_tiles, 8);
+        c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_w13_act, 72, 8, 1, 128, 1, 1);
+    }
+
+    fn dispatchDecodeW2(self: *const Engine, lw: *const LayerWeights, mp: *const InkMoeParams, visit: usize, save_window: bool) void {
+        self.setABuf(self.arena.moe_act, 0);
+        self.setABuf(self.arena.topk_idx, 1);
+        self.setABuf(self.arena.moe_tiles, 2);
+        self.setWBuf(lw.w2.weight, 3);
+        self.setWBuf(lw.w2.scales, 4);
+        self.setWBuf(lw.w2.biases, 5);
+        self.setABuf(self.arena.moe_slot_out, 6);
+        self.setBytes(InkMoeParams, mp, 7);
+        if (lw.w2.mode == .nvfp4_gs16) {
+            c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_w2_slot, 72, 8, 1, 128, 1, 1);
+        } else {
+            c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_w2_slot_affine, 72, mp.rows * 8, 1, 128, 1, 1);
+        }
+
+        self.setABuf(self.arena.moe_slot_out, 0);
+        self.setABuf(self.arena.topk_idx, 1);
+        self.setABuf(self.arena.topk_weights, 2);
+        self.setWBuf(lw.w2.global_scale, 3);
+        self.setWBuf(lw.mlp_conv, 4);
+        self.setABuf(self.arena.conv_states[self.conv_bank][visit][3], 5);
+        self.setABuf(self.arena.residual_f32, 6);
+        self.setABuf(self.arena.h_buf, 7);
+        if (save_window) {
+            self.setABuf(self.arena.verify_windows[visit][3], 8);
+        } else {
+            c.ink_metal_set_buf(self.ctx, null, 0, 8);
+        }
+        self.setBytes(InkMoeParams, mp, 9);
+        c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_decode_sum_conv, 72, 1, 1, 32 * mp.rows, 1, 1);
     }
 
     fn dispatchQmmQkvNax(self: *const Engine, lw: *const LayerWeights, rows: u32, variant: u32) void {
@@ -1763,26 +1821,8 @@ pub const Engine = struct {
             c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_route_select, rows, 1, 1, 32, 1, 1);
 
             if (rows <= 8) {
-                self.setABuf(self.arena.xq_bf16, 0);
-                self.setABuf(self.arena.topk_idx, 1);
-                self.setWBuf(lw.w13.weight, 2);
-                self.setWBuf(lw.w13.scales, 3);
-                self.setWBuf(lw.w13.biases, 4);
-                self.setWBuf(lw.w13.global_scale, 5);
-                self.setABuf(self.arena.moe_act, 6);
-                self.setBytes(InkMoeParams, &moe_p, 7);
-                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_w13_act, 36, rows * @as(u32, Arch.top_k), 1, 256, 1, 1);
-
-                self.setABuf(self.arena.moe_act, 0);
-                self.setABuf(self.arena.topk_idx, 1);
-                self.setABuf(self.arena.topk_weights, 2);
-                self.setWBuf(lw.w2.weight, 3);
-                self.setWBuf(lw.w2.scales, 4);
-                self.setWBuf(lw.w2.biases, 5);
-                self.setWBuf(lw.w2.global_scale, 6);
-                self.setABuf(self.arena.mlp_out_f32, 7);
-                self.setBytes(InkMoeParams, &moe_p, 8);
-                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_w2_reduce, 72, rows, 1, 128, 1, 1);
+                self.dispatchDecodeW13(lw, &moe_p);
+                self.dispatchDecodeW2(lw, &moe_p, visit_idx, opts.save_verify_windows);
             } else {
                 const max_tiles: u32 = 128 + ((rows * @as(u32, Arch.top_k)) / 64);
 
@@ -1841,7 +1881,7 @@ pub const Engine = struct {
                 }
             }
 
-            if (rows <= 16) {
+            if (rows > 8 and rows <= 16) {
                 self.dispatchShortConv(
                     self.arena.mlp_out_f32.offset,
                     true,
@@ -2620,15 +2660,7 @@ pub const Engine = struct {
             const lw = &self.weights.layers[vis.layer_idx];
             const mp = InkMoeParams{ .rows = rows, .mode = @intFromEnum(lw.w13.mode), ._pad0 = 1 };
             if (rows <= 8) {
-                self.setABuf(self.arena.xq_bf16, 0);
-                self.setABuf(self.arena.topk_idx, 1);
-                self.setWBuf(lw.w13.weight, 2);
-                self.setWBuf(lw.w13.scales, 3);
-                self.setWBuf(lw.w13.biases, 4);
-                self.setWBuf(lw.w13.global_scale, 5);
-                self.setABuf(self.arena.moe_act, 6);
-                self.setBytes(InkMoeParams, &mp, 7);
-                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_w13_act, 36, rows * 8, 1, 256, 1, 1);
+                self.dispatchDecodeW13(lw, &mp);
             } else {
                 self.setABuf(self.arena.topk_idx, 0);
                 self.setABuf(self.arena.moe_tile_count, 1);
@@ -2653,20 +2685,11 @@ pub const Engine = struct {
         prof.moe_w13_ms = c.ink_metal_commit_wait(self.ctx);
 
         c.ink_metal_begin(self.ctx, 0);
-        for (self.schedule) |vis| {
+        for (self.schedule, 0..) |vis, visit| {
             const lw = &self.weights.layers[vis.layer_idx];
             const mp = InkMoeParams{ .rows = rows, .mode = @intFromEnum(lw.w2.mode), ._pad0 = 1 };
             if (rows <= 8) {
-                self.setABuf(self.arena.moe_act, 0);
-                self.setABuf(self.arena.topk_idx, 1);
-                self.setABuf(self.arena.topk_weights, 2);
-                self.setWBuf(lw.w2.weight, 3);
-                self.setWBuf(lw.w2.scales, 4);
-                self.setWBuf(lw.w2.biases, 5);
-                self.setWBuf(lw.w2.global_scale, 6);
-                self.setABuf(self.arena.mlp_out_f32, 7);
-                self.setBytes(InkMoeParams, &mp, 8);
-                c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.moe_w2_reduce, 72, rows, 1, 128, 1, 1);
+                self.dispatchDecodeW2(lw, &mp, visit, false);
             } else {
                 self.setABuf(self.arena.moe_act, 0);
                 self.setABuf(self.arena.moe_tile_count, 1);

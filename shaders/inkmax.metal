@@ -61,12 +61,11 @@
 //                               Grid: (L, 1, 1), TG: (256, 1, 1)
 //     ink_moe_w13_act           [0] x_norm(bf16* [L, 2304]) [1] topk_idx(u32* [L, 8]) [2] w13_weight(u32* [128, 2304, 288])
 //                               [3] w13_scales(void*) [4] w13_biases(bf16*) [5] w13_global_scale(f32* [128])
-//                               [6] act_out(bf16* [L, 8, 1152]) [7] InkMoeParams
-//                               Grid: (36, L * 8, 1), TG: (256, 1, 1) (auto-coalesces shared experts across L<=8!)
-//     ink_moe_w2_reduce         [0] act_in(bf16* [L, 8, 1152]) [1] topk_idx(u32* [L, 8]) [2] topk_weights(f32* [L, 8])
-//                               [3] w2_weight(u32* [128, 2304, 144]) [4] w2_scales(void*) [5] w2_biases(bf16*)
-//                               [6] w2_global_scale(f32* [128]) [7] mlp_out_f32(f32* [L, 2304]) [8] InkMoeParams
-//                               Grid: (36, 1, 1) for L<=8 (or (36, L, 1)), TG: (256, 1, 1)
+//                               [6] act_out(bf16* [L, 8, 1152]) [7] InkMoeParams [8] DecodeExpertMap
+//     ink_moe_w2_slot{,_affine} [0] act_in [1] topk_idx [2] DecodeExpertMap (NVFP4 only) [3..5] W2 weight/scales/biases
+//                               [6] slot_out(bf16* [L, 8, 2304]) [7] InkMoeParams
+//                               Both projections use 72 channel tiles and 128 threads/TG for L <= 8.
+//     ink_moe_decode_sum_conv   Ordered FP32 slot sum, short convolution, residual and optional verify window.
 //
 // 11. ink_logit_softcap         [0] raw_logits(bf16* [L, V]) [1] out_logits_f32(f32* [L, V]) [2] InkLogitParams
 //     ink_argmax_rows           [0] logits_f32(f32* [L, V]) [1] out_tokens(u32* [L]) [2] InkLogitParams
@@ -4213,240 +4212,147 @@ kernel void ink_moe_route(
 }
 
 // ============================================================================
-// 10B. ink_moe_w13_act — 128-bit uint4 Expert-Coalesced NVFP4 / Q4 Gate+Up
-//      4 lanes per row -> 8 rows (4 gate+up pairs!) per SG, 100% uint4 loads!
+// Decode/verify expert projections
 // ============================================================================
 
-inline void moe_w13_pairs4_sg(
-    const device bfloat* x_norm,
-    const uint expert_e,
-    const uint m_cnt,
-    const thread uint* match_rows,
-    const thread uint* match_slots,
-    const device uint32_t* w13_weight,
-    const device void* w13_scales,
-    const device bfloat* w13_biases,
-    const bfloat post_scale_bf,
-    device bfloat* act_out,
-    constant InkMoeParams& params,
-    const uint i0, // base pair index (processes i0 + 0..3)
-    const uint lane
-) {
-    const uint H = params.hidden; // 2304
-    const uint sub = lane & 3u;   // 0..3 (4 lanes * 32 weights = 128 weights per step!)
-    const uint r_sub = lane >> 2; // 0..7 (8 rows: gate0, up0, gate1, up1, gate2, up2, gate3, up3)
-    const uint pair_idx = i0 + (r_sub >> 1);
-    const uint w_row = 2u * i0 + r_sub;
-    const bool valid_row = (pair_idx < params.inter);
+// One group builds the compact list in first-slot order. Router top-k is
+// unique within a row, so an expert has at most eight matching slots.
+struct DecodeExpert {
+    uchar expert;
+    uchar count;
+    uchar slots[8];
+};
+struct DecodeExpertMap {
+    uint count;
+    DecodeExpert entries[64];
+};
 
-    // Fast scalar-accumulator decode path when m_cnt == 1 (zero stack indexing, max occupancy!):
-    if (m_cnt == 1u) {
-        float acc0 = 0.0f;
-        const device bfloat* xrow0 = x_norm + size_t(match_rows[0]) * size_t(H);
-        if (params.mode == 4u) {
-            const uint w_stride = H >> 3;
-            const uint s_stride = H >> 4;
-            const size_t row_w_off = (size_t(expert_e) * size_t(2u * params.inter) + size_t(w_row)) * size_t(w_stride);
-            const size_t row_s_off = (size_t(expert_e) * size_t(2u * params.inter) + size_t(w_row)) * size_t(s_stride);
-            for (uint k_base = 0u; k_base < H; k_base += 128u) {
-                const uint k_col = k_base + sub * 32u;
-                const device uint4* xp = (const device uint4*)(xrow0 + k_col);
-                const uint4 u0 = xp[0], u1 = xp[1], u2 = xp[2], u3 = xp[3];
-                const float4 x0 = float4(as_type<bfloat4>(u0.xy)), x1 = float4(as_type<bfloat4>(u0.zw));
-                const float4 x2 = float4(as_type<bfloat4>(u1.xy)), x3 = float4(as_type<bfloat4>(u1.zw));
-                const float4 x4 = float4(as_type<bfloat4>(u2.xy)), x5 = float4(as_type<bfloat4>(u2.zw));
-                const float4 x6 = float4(as_type<bfloat4>(u3.xy)), x7 = float4(as_type<bfloat4>(u3.zw));
-                if (valid_row) {
-                    const uint4 qw = *(const device uint4*)(w13_weight + row_w_off + (k_col >> 3));
-                    const device uint8_t* sp = (const device uint8_t*)w13_scales + row_s_off + (k_col >> 4);
-                    acc0 += decode_fp8_e4m3(sp[0]) * dot_nvfp4_u2(qw.xy, x0, x1, x2, x3)
-                          + decode_fp8_e4m3(sp[1]) * dot_nvfp4_u2(qw.zw, x4, x5, x6, x7);
-                }
-            }
-            acc0 += simd_shuffle_xor(acc0, 1u);
-            acc0 += simd_shuffle_xor(acc0, 2u);
-            const float up_sum = simd_shuffle_down(acc0, 4u);
-            if ((lane & 7u) == 0u && pair_idx < params.inter) {
-                const float gf = float(bfloat(acc0) * post_scale_bf);
-                const float uf = float(bfloat(up_sum) * post_scale_bf);
-                const float sg_val = safe_tanh(gf / params.gate_cap) * params.gate_cap * safe_sigmoid(gf);
-                const float su_val = safe_tanh(uf / params.up_cap) * params.up_cap;
-                act_out[(size_t(match_rows[0]) * size_t(params.top_k) + match_slots[0]) * size_t(params.inter) + pair_idx] =
-                    bfloat(sg_val * su_val);
-            }
+kernel void ink_moe_decode_map(
+    const device uint* topk [[buffer(0)]],
+    device DecodeExpertMap& map [[buffer(1)]],
+    constant InkMoeParams& params [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup uint ids[64];
+    threadgroup uint counts[2];
+    const uint slot_count = params.rows * 8u;
+    ids[tid] = tid < slot_count ? topk[tid] : 128u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint expert = ids[tid];
+    uint leader = tid < slot_count;
+    for (uint i = 0; i < tid; ++i) {
+        if (ids[i] == expert) leader = 0;
+    }
+    const uint prefix = simd_prefix_exclusive_sum(leader);
+    const uint count = simd_sum(leader);
+    if (lane == 0) counts[sg] = count;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) map.count = counts[0] + counts[1];
+    if (!leader) return;
+
+    device DecodeExpert& entry = map.entries[prefix + (sg ? counts[0] : 0)];
+    uint n = 0;
+    for (uint i = tid; i < slot_count; ++i) {
+        if (ids[i] == expert) entry.slots[n++] = uchar(i);
+    }
+    entry.expert = uchar(expert);
+    entry.count = uchar(n);
+}
+
+// A SIMD group computes eight output channels. Each lane keeps the same
+// 32 successive K values in every 128-value block for decode and verify.
+template<bool GateUp, bool Nvfp4, uint Matches>
+inline void moe_decode_project(
+    const device bfloat* input, const device uint* weight, const device void* scales,
+    const device bfloat* biases, device bfloat* output, constant InkMoeParams& params,
+    uint expert, const thread uint* slots, bfloat post_scale, uint col, uint lane
+) {
+    constexpr uint K = GateUp ? 2304u : 1152u;
+    const uint sub = lane & 3u;
+    const uint wrow = expert * 2304u + col;
+    const device uint4* w = (const device uint4*)(weight + wrow * (K / 8u));
+    float acc[Matches] = {};
+    for (uint k = sub * 32u; k < K; k += 128u) {
+        const uint4 qw = w[k / 32u];
+        float sc0, sc1;
+        if (Nvfp4) {
+            const device uchar* sp = (const device uchar*)scales + wrow * (K / 16u) + k / 16u;
+            sc0 = decode_fp8_e4m3(sp[0]);
+            sc1 = decode_fp8_e4m3(sp[1]);
         } else {
-            const uint w_stride = H >> 3;
-            const uint sb_stride = H >> 6;
-            const size_t row_w_off = (size_t(expert_e) * size_t(2u * params.inter) + size_t(w_row)) * size_t(w_stride);
-            const size_t row_sb_off = (size_t(expert_e) * size_t(2u * params.inter) + size_t(w_row)) * size_t(sb_stride);
-            for (uint k_base = 0u; k_base < H; k_base += 128u) {
-                const uint k_col = k_base + sub * 32u;
-                const device uint4* xp = (const device uint4*)(xrow0 + k_col);
-                const uint4 u0 = xp[0], u1 = xp[1], u2 = xp[2], u3 = xp[3];
-                const float4 x0 = float4(as_type<bfloat4>(u0.xy)), x1 = float4(as_type<bfloat4>(u0.zw));
-                const float4 x2 = float4(as_type<bfloat4>(u1.xy)), x3 = float4(as_type<bfloat4>(u1.zw));
-                const float4 x4 = float4(as_type<bfloat4>(u2.xy)), x5 = float4(as_type<bfloat4>(u2.zw));
-                const float4 x6 = float4(as_type<bfloat4>(u3.xy)), x7 = float4(as_type<bfloat4>(u3.zw));
-                if (valid_row) {
-                    const uint4 qw = *(const device uint4*)(w13_weight + row_w_off + (k_col >> 3));
-                    const uint grp = k_col >> 6;
-                    const float sc = float(((const device bfloat*)w13_scales)[row_sb_off + grp]);
-                    const float bi = float(w13_biases[row_sb_off + grp]);
-                    const float4 s4 = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
-                    const float xsum = (s4.x + s4.y) + (s4.z + s4.w);
-                    acc0 += sc * (dot_q4_u2(qw.xy, x0, x1, x2, x3) + dot_q4_u2(qw.zw, x4, x5, x6, x7)) + bi * xsum;
-                }
-            }
-            acc0 += simd_shuffle_xor(acc0, 1u);
-            acc0 += simd_shuffle_xor(acc0, 2u);
-            const float up_sum = simd_shuffle_down(acc0, 4u);
-            if ((lane & 7u) == 0u && pair_idx < params.inter) {
-                const float gf = float(bfloat(acc0));
-                const float uf = float(bfloat(up_sum));
-                const float sg_val = safe_tanh(gf / params.gate_cap) * params.gate_cap * safe_sigmoid(gf);
-                const float su_val = safe_tanh(uf / params.up_cap) * params.up_cap;
-                act_out[(size_t(match_rows[0]) * size_t(params.top_k) + match_slots[0]) * size_t(params.inter) + pair_idx] =
-                    bfloat(sg_val * su_val);
+            const uint group = wrow * (K / 64u) + k / 64u;
+            sc0 = float(((const device bfloat*)scales)[group]);
+            sc1 = float(biases[group]);
+        }
+        #pragma unroll
+        for (uint m = 0; m < Matches; ++m) {
+            const uint row = GateUp ? slots[m] / 8u : slots[m];
+            const device bfloat4* x = (const device bfloat4*)(input + row * K + k);
+            const float4 x0 = float4(x[0]), x1 = float4(x[1]), x2 = float4(x[2]), x3 = float4(x[3]);
+            const float4 x4 = float4(x[4]), x5 = float4(x[5]), x6 = float4(x[6]), x7 = float4(x[7]);
+            if (Nvfp4) {
+                acc[m] += sc0 * dot_nvfp4_u2(qw.xy, x0, x1, x2, x3)
+                        + sc1 * dot_nvfp4_u2(qw.zw, x4, x5, x6, x7);
+            } else {
+                const float4 s4 = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+                const float xsum = (s4.x + s4.y) + (s4.z + s4.w);
+                acc[m] += sc0 * (dot_q4_u2(qw.xy, x0, x1, x2, x3) + dot_q4_u2(qw.zw, x4, x5, x6, x7)) + sc1 * xsum;
             }
         }
-        return;
     }
 
-    // Zero-spill scalar accumulators for coalesced m_cnt = 2..8!
-    const uint mr0 = match_rows[0], ms0 = match_slots[0];
-    const uint mr1 = (m_cnt > 1u) ? match_rows[1] : 0u, ms1 = (m_cnt > 1u) ? match_slots[1] : 0u;
-    const uint mr2 = (m_cnt > 2u) ? match_rows[2] : 0u, ms2 = (m_cnt > 2u) ? match_slots[2] : 0u;
-    const uint mr3 = (m_cnt > 3u) ? match_rows[3] : 0u, ms3 = (m_cnt > 3u) ? match_slots[3] : 0u;
-    const uint mr4 = (m_cnt > 4u) ? match_rows[4] : 0u, ms4 = (m_cnt > 4u) ? match_slots[4] : 0u;
-    const uint mr5 = (m_cnt > 5u) ? match_rows[5] : 0u, ms5 = (m_cnt > 5u) ? match_slots[5] : 0u;
-    const uint mr6 = (m_cnt > 6u) ? match_rows[6] : 0u, ms6 = (m_cnt > 6u) ? match_slots[6] : 0u;
-    const uint mr7 = (m_cnt > 7u) ? match_rows[7] : 0u, ms7 = (m_cnt > 7u) ? match_slots[7] : 0u;
-    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
-
-    if (params.mode == 4u) {
-        const uint w_stride = H >> 3;
-        const uint s_stride = H >> 4;
-        const size_t row_w_off = (size_t(expert_e) * size_t(2u * params.inter) + size_t(w_row)) * size_t(w_stride);
-        const size_t row_s_off = (size_t(expert_e) * size_t(2u * params.inter) + size_t(w_row)) * size_t(s_stride);
-
-        for (uint k_base = 0u; k_base < H; k_base += 128u) {
-            const uint k_col = k_base + sub * 32u;
-            uint4 qw = uint4(0u);
-            float sc0 = 0.0f, sc1 = 0.0f;
-            if (valid_row) {
-                qw = *(const device uint4*)(w13_weight + row_w_off + (k_col >> 3));
-                const device uint8_t* sp = (const device uint8_t*)w13_scales + row_s_off + (k_col >> 4);
-                sc0 = decode_fp8_e4m3(sp[0]);
-                sc1 = decode_fp8_e4m3(sp[1]);
+    #pragma unroll
+    for (uint m = 0; m < Matches; ++m) {
+        float sum = acc[m];
+        sum += simd_shuffle_xor(sum, 1u);
+        sum += simd_shuffle_xor(sum, 2u);
+        if (GateUp) {
+            const float up = simd_shuffle_down(sum, 4u);
+            if ((lane & 7u) == 0u) {
+                const float gf = float(bfloat(sum) * post_scale);
+                const float uf = float(bfloat(up) * post_scale);
+                const float gate = safe_tanh(gf / params.gate_cap) * params.gate_cap * safe_sigmoid(gf);
+                output[slots[m] * 1152u + col / 2u] = bfloat(gate * (safe_tanh(uf / params.up_cap) * params.up_cap));
             }
-
-            #define W13_NV_ACC(IDX, MR, ACC_V) \
-                if (m_cnt > (IDX)) { \
-                    const device uint4* xp = (const device uint4*)(x_norm + size_t(MR) * size_t(H) + k_col); \
-                    const uint4 u0 = xp[0], u1 = xp[1], u2 = xp[2], u3 = xp[3]; \
-                    const float4 x0 = float4(as_type<bfloat4>(u0.xy)), x1 = float4(as_type<bfloat4>(u0.zw)); \
-                    const float4 x2 = float4(as_type<bfloat4>(u1.xy)), x3 = float4(as_type<bfloat4>(u1.zw)); \
-                    const float4 x4 = float4(as_type<bfloat4>(u2.xy)), x5 = float4(as_type<bfloat4>(u2.zw)); \
-                    const float4 x6 = float4(as_type<bfloat4>(u3.xy)), x7 = float4(as_type<bfloat4>(u3.zw)); \
-                    if (valid_row) ACC_V += sc0 * dot_nvfp4_u2(qw.xy, x0, x1, x2, x3) + sc1 * dot_nvfp4_u2(qw.zw, x4, x5, x6, x7); \
-                }
-            W13_NV_ACC(0u, mr0, a0)
-            W13_NV_ACC(1u, mr1, a1)
-            W13_NV_ACC(2u, mr2, a2)
-            W13_NV_ACC(3u, mr3, a3)
-            W13_NV_ACC(4u, mr4, a4)
-            W13_NV_ACC(5u, mr5, a5)
-            W13_NV_ACC(6u, mr6, a6)
-            W13_NV_ACC(7u, mr7, a7)
-            #undef W13_NV_ACC
+        } else if (sub == 0u) {
+            output[slots[m] * 2304u + col] = bfloat(sum);
         }
+    }
+}
 
-        #define W13_NV_OUT(IDX, MR, MS, ACC_V) \
-            if (m_cnt > (IDX)) { \
-                float sum = ACC_V; \
-                sum += simd_shuffle_xor(sum, 1u); \
-                sum += simd_shuffle_xor(sum, 2u); \
-                const float up_sum = simd_shuffle_down(sum, 4u); \
-                if ((lane & 7u) == 0u && pair_idx < params.inter) { \
-                    const float gf = float(bfloat(sum) * post_scale_bf); \
-                    const float uf = float(bfloat(up_sum) * post_scale_bf); \
-                    const float sg_val = safe_tanh(gf / params.gate_cap) * params.gate_cap * safe_sigmoid(gf); \
-                    const float su_val = safe_tanh(uf / params.up_cap) * params.up_cap; \
-                    act_out[(size_t(MR) * size_t(params.top_k) + (MS)) * size_t(params.inter) + pair_idx] = bfloat(sg_val * su_val); \
-                } \
-            }
-        W13_NV_OUT(0u, mr0, ms0, a0)
-        W13_NV_OUT(1u, mr1, ms1, a1)
-        W13_NV_OUT(2u, mr2, ms2, a2)
-        W13_NV_OUT(3u, mr3, ms3, a3)
-        W13_NV_OUT(4u, mr4, ms4, a4)
-        W13_NV_OUT(5u, mr5, ms5, a5)
-        W13_NV_OUT(6u, mr6, ms6, a6)
-        W13_NV_OUT(7u, mr7, ms7, a7)
-        #undef W13_NV_OUT
-    } else {
-        const uint w_stride = H >> 3;
-        const uint sb_stride = H >> 6;
-        const size_t row_w_off = (size_t(expert_e) * size_t(2u * params.inter) + size_t(w_row)) * size_t(w_stride);
-        const size_t row_sb_off = (size_t(expert_e) * size_t(2u * params.inter) + size_t(w_row)) * size_t(sb_stride);
-
-        for (uint k_base = 0u; k_base < H; k_base += 128u) {
-            const uint k_col = k_base + sub * 32u;
-            uint4 qw = uint4(0u);
-            float sc = 0.0f, bi = 0.0f;
-            if (valid_row) {
-                qw = *(const device uint4*)(w13_weight + row_w_off + (k_col >> 3));
-                const uint grp = k_col >> 6;
-                sc = float(((const device bfloat*)w13_scales)[row_sb_off + grp]);
-                bi = float(w13_biases[row_sb_off + grp]);
-            }
-
-            #define W13_Q4_ACC(IDX, MR, ACC_V) \
-                if (m_cnt > (IDX)) { \
-                    const device uint4* xp = (const device uint4*)(x_norm + size_t(MR) * size_t(H) + k_col); \
-                    const uint4 u0 = xp[0], u1 = xp[1], u2 = xp[2], u3 = xp[3]; \
-                    const float4 x0 = float4(as_type<bfloat4>(u0.xy)), x1 = float4(as_type<bfloat4>(u0.zw)); \
-                    const float4 x2 = float4(as_type<bfloat4>(u1.xy)), x3 = float4(as_type<bfloat4>(u1.zw)); \
-                    const float4 x4 = float4(as_type<bfloat4>(u2.xy)), x5 = float4(as_type<bfloat4>(u2.zw)); \
-                    const float4 x6 = float4(as_type<bfloat4>(u3.xy)), x7 = float4(as_type<bfloat4>(u3.zw)); \
-                    const float4 s4 = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7); \
-                    const float xsum = (s4.x + s4.y) + (s4.z + s4.w); \
-                    if (valid_row) ACC_V += sc * (dot_q4_u2(qw.xy, x0, x1, x2, x3) + dot_q4_u2(qw.zw, x4, x5, x6, x7)) + bi * xsum; \
-                }
-            W13_Q4_ACC(0u, mr0, a0)
-            W13_Q4_ACC(1u, mr1, a1)
-            W13_Q4_ACC(2u, mr2, a2)
-            W13_Q4_ACC(3u, mr3, a3)
-            W13_Q4_ACC(4u, mr4, a4)
-            W13_Q4_ACC(5u, mr5, a5)
-            W13_Q4_ACC(6u, mr6, a6)
-            W13_Q4_ACC(7u, mr7, a7)
-            #undef W13_Q4_ACC
+template<bool GateUp, bool Nvfp4>
+inline void moe_decode_group(
+    const device bfloat* input, const device uint* weight, const device void* scales,
+    const device bfloat* biases, const device float* global_scale, device bfloat* output,
+    const device uint* topk, const device DecodeExpertMap& map, constant InkMoeParams& params,
+    uint col, uint group_index, uint stride, uint lane
+) {
+    const bool single = params.rows == 1u;
+    const uint groups = single ? 8u : map.count;
+    for (; group_index < groups; group_index += stride) {
+        const uint expert = single ? topk[group_index] : map.entries[group_index].expert;
+        const uint n = single ? 1u : map.entries[group_index].count;
+        bfloat scale = bfloat(1.0f);
+        if (GateUp && Nvfp4 && global_scale != nullptr) {
+            scale = bfloat(params._pad0 == 1u ? global_scale[expert] : global_scale[expert] * (1.0f / 2688.0f));
         }
-
-        #define W13_Q4_OUT(IDX, MR, MS, ACC_V) \
-            if (m_cnt > (IDX)) { \
-                float sum = ACC_V; \
-                sum += simd_shuffle_xor(sum, 1u); \
-                sum += simd_shuffle_xor(sum, 2u); \
-                const float up_sum = simd_shuffle_down(sum, 4u); \
-                if ((lane & 7u) == 0u && pair_idx < params.inter) { \
-                    const float gf = float(bfloat(sum)); \
-                    const float uf = float(bfloat(up_sum)); \
-                    const float sg_val = safe_tanh(gf / params.gate_cap) * params.gate_cap * safe_sigmoid(gf); \
-                    const float su_val = safe_tanh(uf / params.up_cap) * params.up_cap; \
-                    act_out[(size_t(MR) * size_t(params.top_k) + (MS)) * size_t(params.inter) + pair_idx] = bfloat(sg_val * su_val); \
-                } \
-            }
-        W13_Q4_OUT(0u, mr0, ms0, a0)
-        W13_Q4_OUT(1u, mr1, ms1, a1)
-        W13_Q4_OUT(2u, mr2, ms2, a2)
-        W13_Q4_OUT(3u, mr3, ms3, a3)
-        W13_Q4_OUT(4u, mr4, ms4, a4)
-        W13_Q4_OUT(5u, mr5, ms5, a5)
-        W13_Q4_OUT(6u, mr6, ms6, a6)
-        W13_Q4_OUT(7u, mr7, ms7, a7)
-        #undef W13_Q4_OUT
+        uint slots[8];
+        for (uint m = 0; m < n; ++m) slots[m] = single ? group_index : map.entries[group_index].slots[m];
+        // Reuse a weight load across four, two, or one matching inputs
+        // using compile-time accumulator counts for each projection.
+        uint m = 0;
+        for (; m + 4u <= n; m += 4u) {
+            moe_decode_project<GateUp, Nvfp4, 4>(input, weight, scales, biases, output, params, expert, slots + m, scale, col, lane);
+        }
+        if (m + 2u <= n) {
+            moe_decode_project<GateUp, Nvfp4, 2>(input, weight, scales, biases, output, params, expert, slots + m, scale, col, lane);
+            m += 2u;
+        }
+        if (m < n) {
+            moe_decode_project<GateUp, Nvfp4, 1>(input, weight, scales, biases, output, params, expert, slots + m, scale, col, lane);
+        }
     }
 }
 
@@ -4459,201 +4365,33 @@ kernel void ink_moe_w13_act(
     const device float* w13_global_scale [[buffer(5)]],
     device bfloat* act_out               [[buffer(6)]],
     constant InkMoeParams& params        [[buffer(7)]],
+    const device DecodeExpertMap& map    [[buffer(8)]],
     uint3 tg_pos                         [[threadgroup_position_in_grid]],
     uint3 tgs_per_grid                   [[threadgroups_per_grid]],
     uint3 tg_size                        [[threads_per_threadgroup]],
     uint lane                            [[thread_index_in_simdgroup]],
     uint sg                              [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint L = params.rows;
-    const uint K = params.top_k;
-    const uint total_rs = L * K;
-    if (total_rs == 0u) return;
-
-    const uint nsg = tg_size.x >> 5;
-    uint pair_tg = tg_pos.x;
-    uint pair_tgs = tgs_per_grid.x;
-    uint rs_start = 0u;
-    uint rs_stride = 1u;
-
-    if (tgs_per_grid.z > 1u) {
-        rs_start = tg_pos.y * K + tg_pos.z;
-        rs_stride = tgs_per_grid.y * K;
-    } else if (tgs_per_grid.y > 1u || total_rs == 1u) {
-        rs_start = tg_pos.y;
-        rs_stride = tgs_per_grid.y;
-    } else {
-        rs_start = 0u;
-        rs_stride = 1u;
-    }
-
-    for (uint rs = rs_start; rs < total_rs; rs += rs_stride) {
-        const uint32_t expert_e = topk_idx[rs];
-        uint match_rows[8];
-        uint match_slots[8];
-        uint m_cnt = 0u;
-
-        if (L > 1u && L <= 8u && rs_stride >= total_rs) {
-            bool earlier = false;
-            for (uint q = 0u; q < rs; ++q) {
-                if (topk_idx[q] == expert_e) {
-                    earlier = true;
-                    break;
-                }
-            }
-            if (earlier) continue;
-            for (uint q = rs; q < total_rs && m_cnt < 8u; ++q) {
-                if (topk_idx[q] == expert_e) {
-                    match_rows[m_cnt] = q / K;
-                    match_slots[m_cnt] = q % K;
-                    m_cnt += 1u;
-                }
-            }
-        } else {
-            match_rows[0] = rs / K;
-            match_slots[0] = rs % K;
-            m_cnt = 1u;
-        }
-
-        bfloat post_s = bfloat(1.0f);
-        if (params.mode == 4u && w13_global_scale != nullptr) {
-            const float gs = (params._pad0 == 1u)
-                ? w13_global_scale[expert_e]
-                : (w13_global_scale[expert_e] * (1.0f / 2688.0f));
-            post_s = bfloat(gs);
-        }
-
-        const uint total_sgs = pair_tgs * nsg;
-        for (uint i0 = (pair_tg * nsg + sg) * 4u; i0 < params.inter; i0 += total_sgs * 4u) {
-            moe_w13_pairs4_sg(
-                x_norm, expert_e, m_cnt, match_rows, match_slots,
-                w13_weight, w13_scales, w13_biases, post_s,
-                act_out, params, i0, lane
-            );
-        }
-    }
-}
-
-// ============================================================================
-// 10C. ink_moe_w2_reduce — 128-bit uint4 Expert-Coalesced W2 + FP32 Reduce
-//      4 lanes per col -> 8 output cols per SG, only 16 float acc VGPRs!
-// ============================================================================
-
-inline void moe_w2_accum_expert_cols8(
-    const device bfloat* act_in,
-    const uint expert_e,
-    const uint m_cnt,
-    const thread uint* match_rows,
-    const thread uint* match_slots,
-    const thread float* match_weights,
-    const device uint32_t* w2_weight,
-    const device void* w2_scales,
-    const device bfloat* w2_biases,
-    constant InkMoeParams& params,
-    const uint c0,
-    const uint lane,
-    thread float out_acc[8]
-) {
-    const uint H = params.hidden; // 2304
-    const uint I = params.inter;  // 1152
-    const uint sub = lane & 3u;   // 0..3 (32 weights per lane -> 128 weights per step!)
-    const uint r_sub = lane >> 2; // 0..7 (8 output cols per SG!)
-    const uint col_c = c0 + r_sub;
-    const bool valid_col = (col_c < H);
-
-    float dot_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-
+    const uint col = (tg_pos.x * (tg_size.x / 32u) + sg) * 8u + lane / 4u;
     if (params.mode == 4u) {
-        const uint w_stride = I >> 3; // 144 u32s
-        const uint s_stride = I >> 4; // 72 u8s
-        const size_t row_w_off = (size_t(expert_e) * size_t(H) + size_t(col_c)) * size_t(w_stride);
-        const size_t row_s_off = (size_t(expert_e) * size_t(H) + size_t(col_c)) * size_t(s_stride);
-
-        for (uint k_base = 0u; k_base < I; k_base += 128u) {
-            const uint k_col = k_base + sub * 32u;
-            const uint w_idx = k_col >> 3;
-            const uint grp0 = k_col >> 4;
-
-            uint4 qw = uint4(0u);
-            float sc0 = 0.0f, sc1 = 0.0f;
-            if (valid_col) {
-                qw = *(const device uint4*)(w2_weight + row_w_off + w_idx);
-                const device uint8_t* sp = (const device uint8_t*)w2_scales + row_s_off + grp0;
-                sc0 = decode_fp8_e4m3(sp[0]);
-                sc1 = decode_fp8_e4m3(sp[1]);
-            }
-
-            for (uint m = 0; m < m_cnt; ++m) {
-                const size_t a_off = (size_t(match_rows[m]) * size_t(params.top_k) + match_slots[m]) * size_t(I) + k_col;
-                const device uint4* xp = (const device uint4*)(act_in + a_off);
-                const uint4 u0 = xp[0], u1 = xp[1], u2 = xp[2], u3 = xp[3];
-                const float4 x0 = float4(as_type<bfloat4>(u0.xy)), x1 = float4(as_type<bfloat4>(u0.zw));
-                const float4 x2 = float4(as_type<bfloat4>(u1.xy)), x3 = float4(as_type<bfloat4>(u1.zw));
-                const float4 x4 = float4(as_type<bfloat4>(u2.xy)), x5 = float4(as_type<bfloat4>(u2.zw));
-                const float4 x6 = float4(as_type<bfloat4>(u3.xy)), x7 = float4(as_type<bfloat4>(u3.zw));
-                if (valid_col) {
-                    dot_acc[m] += sc0 * dot_nvfp4_u2(qw.xy, x0, x1, x2, x3)
-                                + sc1 * dot_nvfp4_u2(qw.zw, x4, x5, x6, x7);
-                }
-            }
-        }
+        moe_decode_group<true, true>(x_norm, w13_weight, w13_scales, w13_biases, w13_global_scale,
+            act_out, topk_idx, map, params, col, tg_pos.y, tgs_per_grid.y, lane);
     } else {
-        const uint w_stride = I >> 3;  // 144
-        const uint sb_stride = I >> 6; // 18
-        const size_t row_w_off = (size_t(expert_e) * size_t(H) + size_t(col_c)) * size_t(w_stride);
-        const size_t row_sb_off = (size_t(expert_e) * size_t(H) + size_t(col_c)) * size_t(sb_stride);
-
-        for (uint k_base = 0u; k_base < I; k_base += 128u) {
-            const uint k_col = k_base + sub * 32u;
-            const uint w_idx = k_col >> 3;
-            const uint grp = k_col >> 6;
-
-            uint4 qw = uint4(0u);
-            float sc = 0.0f, bi = 0.0f;
-            if (valid_col) {
-                qw = *(const device uint4*)(w2_weight + row_w_off + w_idx);
-                sc = float(((const device bfloat*)w2_scales)[row_sb_off + grp]);
-                bi = float(w2_biases[row_sb_off + grp]);
-            }
-
-            for (uint m = 0; m < m_cnt; ++m) {
-                const size_t a_off = (size_t(match_rows[m]) * size_t(params.top_k) + match_slots[m]) * size_t(I) + k_col;
-                const device uint4* xp = (const device uint4*)(act_in + a_off);
-                const uint4 u0 = xp[0], u1 = xp[1], u2 = xp[2], u3 = xp[3];
-                const float4 x0 = float4(as_type<bfloat4>(u0.xy)), x1 = float4(as_type<bfloat4>(u0.zw));
-                const float4 x2 = float4(as_type<bfloat4>(u1.xy)), x3 = float4(as_type<bfloat4>(u1.zw));
-                const float4 x4 = float4(as_type<bfloat4>(u2.xy)), x5 = float4(as_type<bfloat4>(u2.zw));
-                const float4 x6 = float4(as_type<bfloat4>(u3.xy)), x7 = float4(as_type<bfloat4>(u3.zw));
-                const float4 s4 = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
-                const float xsum = (s4.x + s4.y) + (s4.z + s4.w);
-                if (valid_col) {
-                    const float qd = dot_q4_u2(qw.xy, x0, x1, x2, x3) + dot_q4_u2(qw.zw, x4, x5, x6, x7);
-                    dot_acc[m] += sc * qd + bi * xsum;
-                }
-            }
-        }
-    }
-
-    for (uint m = 0; m < m_cnt; ++m) {
-        float z_sum = dot_acc[m];
-        z_sum += simd_shuffle_xor(z_sum, 1u);
-        z_sum += simd_shuffle_xor(z_sum, 2u);
-        if (sub == 0u && valid_col) {
-            out_acc[match_rows[m]] += float(bfloat(z_sum)) * match_weights[m];
-        }
+        moe_decode_group<true, false>(x_norm, w13_weight, w13_scales, w13_biases, nullptr,
+            act_out, topk_idx, map, params, col, tg_pos.y, tgs_per_grid.y, lane);
     }
 }
 
-kernel void ink_moe_w2_reduce(
+// Keep the affine K loop and strided channel loop in the v5 form. Moving
+// this dot into the multi-row specialization changes FP contraction on M5.
+kernel void ink_moe_w2_slot_affine(
     const device bfloat* act_in          [[buffer(0)]],
     const device uint32_t* topk_idx      [[buffer(1)]],
-    const device float* topk_weights     [[buffer(2)]],
     const device uint32_t* w2_weight     [[buffer(3)]],
     const device void* w2_scales         [[buffer(4)]],
     const device bfloat* w2_biases       [[buffer(5)]],
-    const device float* w2_global_scale  [[buffer(6)]],
-    device float* mlp_out_f32            [[buffer(7)]],
-    constant InkMoeParams& params        [[buffer(8)]],
+    device bfloat* slot_out              [[buffer(6)]],
+    constant InkMoeParams& params        [[buffer(7)]],
     uint3 tg_pos                         [[threadgroup_position_in_grid]],
     uint3 tgs_per_grid                   [[threadgroups_per_grid]],
     uint3 tg_size                        [[threads_per_threadgroup]],
@@ -4661,7 +4399,6 @@ kernel void ink_moe_w2_reduce(
     uint sg                              [[simdgroup_index_in_threadgroup]]
 ) {
     const uint L = params.rows;
-    const uint K = params.top_k;
     const uint H = params.hidden;
     if (L == 0u || H == 0u) return;
 
@@ -4670,81 +4407,119 @@ kernel void ink_moe_w2_reduce(
     const uint sub = lane & 3u;
     const uint r_sub = lane >> 2;
 
-    // Unified zero-spill scalar-accumulator path for ALL L >= 1 (100% bit-exact k=0..7 reduction order!):
-    for (uint r = tg_pos.y; r < L; r += max(tgs_per_grid.y, 1u)) {
-        for (uint c0 = (tg_pos.x * nsg + sg) * 8u; c0 < H; c0 += total_sgs * 8u) {
-            const uint col_c = c0 + r_sub;
-            const bool valid_col = (col_c < H);
-            float sum_col = 0.0f;
+    for (uint c0 = (tg_pos.x * nsg + sg) * 8u; c0 < H; c0 += total_sgs * 8u) {
+        const uint col_c = c0 + r_sub;
+        const bool valid_col = (col_c < H);
+        const uint rs = tg_pos.y;
+        const uint expert_e = topk_idx[rs];
+        const device bfloat* arow = act_in + size_t(rs) * params.inter;
+        float dacc = 0.0f;
 
-            for (uint k = 0; k < K; ++k) {
-                const uint32_t expert_e = topk_idx[r * K + k];
-                float post_s = 1.0f;
-                if (params.mode == 4u && w2_global_scale != nullptr) {
-                    post_s = (params._pad0 == 1u)
-                        ? w2_global_scale[expert_e]
-                        : (w2_global_scale[expert_e] * (1.0f / 2688.0f));
-                }
-                const float wt = topk_weights[r * K + k] * post_s;
-                const device bfloat* arow = act_in + (size_t(r) * size_t(K) + size_t(k)) * size_t(params.inter);
-                float dacc = 0.0f;
-
-                if (params.mode == 4u) {
-                    const uint w_stride = params.inter >> 3;
-                    const uint s_stride = params.inter >> 4;
-                    const size_t row_w_off = (size_t(expert_e) * size_t(H) + size_t(col_c)) * size_t(w_stride);
-                    const size_t row_s_off = (size_t(expert_e) * size_t(H) + size_t(col_c)) * size_t(s_stride);
-                    for (uint k_base = 0u; k_base < params.inter; k_base += 128u) {
-                        const uint k_col = k_base + sub * 32u;
-                        const device uint4* xp = (const device uint4*)(arow + k_col);
-                        const uint4 u0 = xp[0], u1 = xp[1], u2 = xp[2], u3 = xp[3];
-                        const float4 x0 = float4(as_type<bfloat4>(u0.xy)), x1 = float4(as_type<bfloat4>(u0.zw));
-                        const float4 x2 = float4(as_type<bfloat4>(u1.xy)), x3 = float4(as_type<bfloat4>(u1.zw));
-                        const float4 x4 = float4(as_type<bfloat4>(u2.xy)), x5 = float4(as_type<bfloat4>(u2.zw));
-                        const float4 x6 = float4(as_type<bfloat4>(u3.xy)), x7 = float4(as_type<bfloat4>(u3.zw));
-                        if (valid_col) {
-                            const uint4 qw = *(const device uint4*)(w2_weight + row_w_off + (k_col >> 3));
-                            const device uint8_t* sp = (const device uint8_t*)w2_scales + row_s_off + (k_col >> 4);
-                            dacc += decode_fp8_e4m3(sp[0]) * dot_nvfp4_u2(qw.xy, x0, x1, x2, x3)
-                                  + decode_fp8_e4m3(sp[1]) * dot_nvfp4_u2(qw.zw, x4, x5, x6, x7);
-                        }
-                    }
-                } else {
-                    const uint w_stride = params.inter >> 3;
-                    const uint sb_stride = params.inter >> 6;
-                    const size_t row_w_off = (size_t(expert_e) * size_t(H) + size_t(col_c)) * size_t(w_stride);
-                    const size_t row_sb_off = (size_t(expert_e) * size_t(H) + size_t(col_c)) * size_t(sb_stride);
-                    for (uint k_base = 0u; k_base < params.inter; k_base += 128u) {
-                        const uint k_col = k_base + sub * 32u;
-                        const device uint4* xp = (const device uint4*)(arow + k_col);
-                        const uint4 u0 = xp[0], u1 = xp[1], u2 = xp[2], u3 = xp[3];
-                        const float4 x0 = float4(as_type<bfloat4>(u0.xy)), x1 = float4(as_type<bfloat4>(u0.zw));
-                        const float4 x2 = float4(as_type<bfloat4>(u1.xy)), x3 = float4(as_type<bfloat4>(u1.zw));
-                        const float4 x4 = float4(as_type<bfloat4>(u2.xy)), x5 = float4(as_type<bfloat4>(u2.zw));
-                        const float4 x6 = float4(as_type<bfloat4>(u3.xy)), x7 = float4(as_type<bfloat4>(u3.zw));
-                        if (valid_col) {
-                            const uint4 qw = *(const device uint4*)(w2_weight + row_w_off + (k_col >> 3));
-                            const uint grp = k_col >> 6;
-                            const float sc = float(((const device bfloat*)w2_scales)[row_sb_off + grp]);
-                            const float bi = float(w2_biases[row_sb_off + grp]);
-                            const float4 s4 = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
-                            const float xsum = (s4.x + s4.y) + (s4.z + s4.w);
-                            dacc += sc * (dot_q4_u2(qw.xy, x0, x1, x2, x3) + dot_q4_u2(qw.zw, x4, x5, x6, x7)) + bi * xsum;
-                        }
-                    }
-                }
-
-                dacc += simd_shuffle_xor(dacc, 1u);
-                dacc += simd_shuffle_xor(dacc, 2u);
-                if (sub == 0u && valid_col) {
-                    sum_col += float(bfloat(dacc)) * wt;
-                }
-            }
-
-            if (sub == 0u && valid_col) {
-                mlp_out_f32[size_t(r) * size_t(H) + col_c] = sum_col;
+        const uint w_stride = params.inter >> 3;
+        const uint sb_stride = params.inter >> 6;
+        const size_t row_w_off = (size_t(expert_e) * size_t(H) + size_t(col_c)) * size_t(w_stride);
+        const size_t row_sb_off = (size_t(expert_e) * size_t(H) + size_t(col_c)) * size_t(sb_stride);
+        for (uint k_base = 0u; k_base < params.inter; k_base += 128u) {
+            const uint k_col = k_base + sub * 32u;
+            const device uint4* xp = (const device uint4*)(arow + k_col);
+            const uint4 u0 = xp[0], u1 = xp[1], u2 = xp[2], u3 = xp[3];
+            const float4 x0 = float4(as_type<bfloat4>(u0.xy)), x1 = float4(as_type<bfloat4>(u0.zw));
+            const float4 x2 = float4(as_type<bfloat4>(u1.xy)), x3 = float4(as_type<bfloat4>(u1.zw));
+            const float4 x4 = float4(as_type<bfloat4>(u2.xy)), x5 = float4(as_type<bfloat4>(u2.zw));
+            const float4 x6 = float4(as_type<bfloat4>(u3.xy)), x7 = float4(as_type<bfloat4>(u3.zw));
+            if (valid_col) {
+                const uint4 qw = *(const device uint4*)(w2_weight + row_w_off + (k_col >> 3));
+                const uint grp = k_col >> 6;
+                const float sc = float(((const device bfloat*)w2_scales)[row_sb_off + grp]);
+                const float bi = float(w2_biases[row_sb_off + grp]);
+                const float4 s4 = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+                const float xsum = (s4.x + s4.y) + (s4.z + s4.w);
+                dacc += sc * (dot_q4_u2(qw.xy, x0, x1, x2, x3) + dot_q4_u2(qw.zw, x4, x5, x6, x7)) + bi * xsum;
             }
         }
+
+        dacc += simd_shuffle_xor(dacc, 1u);
+        dacc += simd_shuffle_xor(dacc, 2u);
+        if (sub == 0u && valid_col) {
+            slot_out[size_t(rs) * H + col_c] = bfloat(dacc);
+        }
+    }
+}
+
+kernel void ink_moe_w2_slot(
+    const device bfloat* act_in          [[buffer(0)]],
+    const device uint32_t* topk_idx      [[buffer(1)]],
+    const device DecodeExpertMap& map    [[buffer(2)]],
+    const device uint32_t* w2_weight     [[buffer(3)]],
+    const device void* w2_scales         [[buffer(4)]],
+    const device bfloat* w2_biases       [[buffer(5)]],
+    device bfloat* slot_out              [[buffer(6)]],
+    constant InkMoeParams& params        [[buffer(7)]],
+    uint3 tg_pos                         [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid                   [[threadgroups_per_grid]],
+    uint3 tg_size                        [[threads_per_threadgroup]],
+    uint lane                            [[thread_index_in_simdgroup]],
+    uint sg                              [[simdgroup_index_in_threadgroup]]
+) {
+    const uint col = (tg_pos.x * (tg_size.x / 32u) + sg) * 8u + lane / 4u;
+    moe_decode_group<false, true>(act_in, w2_weight, w2_scales, w2_biases, nullptr,
+        slot_out, topk_idx, map, params, col, tg_pos.y, tgs_per_grid.y, lane);
+}
+
+// One SIMD group per row, one lane per channel. Each threadgroup owns
+// its 32 channels of the in-place convolution state and rollback window.
+kernel void ink_moe_decode_sum_conv(
+    const device bfloat* slots [[buffer(0)]],
+    const device uint* topk [[buffer(1)]],
+    const device float* weights [[buffer(2)]],
+    const device float* global_scale [[buffer(3)]],
+    const device bfloat4* taps [[buffer(4)]],
+    device float* state [[buffer(5)]],
+    const device float* residual [[buffer(6)]],
+    device bfloat* out [[buffer(7)]],
+    device float* saved [[buffer(8)]],
+    constant InkMoeParams& params [[buffer(9)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint row [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    #pragma clang fp contract(off)
+    constexpr uint H = 2304u;
+    const uint col = tg.x * 32u + lane;
+    threadgroup float window[3 + 8][32];
+    if (row == 0u) {
+        for (uint t = 0; t < 3u; ++t) {
+            const float v = state[t * H + col];
+            window[t][lane] = v;
+            if (saved != nullptr) saved[t * H + col] = v;
+        }
+    }
+    float sum = 0.0f;
+    #pragma unroll
+    for (uint k = 0; k < 8u; ++k) {
+        const uint rs = row * 8u + k;
+        float scale = 1.0f;
+        if (params.mode == 4u && global_scale != nullptr) {
+            const float gs = global_scale[topk[rs]];
+            scale = params._pad0 == 1u ? gs : gs * (1.0f / 2688.0f);
+        }
+        sum = fma(float(slots[rs * H + col]), weights[rs] * scale, sum);
+    }
+    const float own = float(bfloat(sum));
+    window[row + 3u][lane] = own;
+    if (saved != nullptr) saved[(row + 3u) * H + col] = own;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float4 tap = float4(taps[col]);
+    float acc = tap.x * window[row][lane];
+    acc += tap.y * window[row + 1u][lane];
+    acc += tap.z * window[row + 2u][lane];
+    acc += tap.w * own;
+    const float conv = float(bfloat(acc));
+    const float v = float(bfloat((conv + own) * 0.4472135954999579f));
+    out[row * H + col] = bfloat(residual[row * H + col] + v);
+    if (row + 1u == params.rows) {
+        for (uint t = 0; t < 3u; ++t) state[t * H + col] = window[params.rows + t][lane];
     }
 }
 
