@@ -18,7 +18,7 @@ pub const DepthController = struct {
     total_accepted: u64 = 0,
     depth_hist: [Arch.dspark_max_drafts + 1]u64 = @splat(0),
 
-    const ratios = [8]f32{ 1.00, 1.40, 1.54, 1.68, 1.85, 2.06, 2.32, 2.62 };
+    const ratios = [8]f32{ 1.00, 1.38, 1.52, 1.68, 1.82, 1.99, 2.18, 2.40 };
 
     pub fn init(fixed_depth: ?u32, max_depth: u32) DepthController {
         const clamped_max = @min(max_depth, @as(u32, Arch.dspark_max_drafts));
