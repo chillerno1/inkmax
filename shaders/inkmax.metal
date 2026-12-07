@@ -2531,6 +2531,31 @@ kernel void ink_conv_rollback(
     conv_state_out[2ul * C + c] = verify_window[size_t(k + 2u) * size_t(C) + c];
 }
 
+struct InkBatchedRollbackParams {
+    uint keep_offset;
+    uint window_rows;
+    uint kv_channels;
+    uint hidden_channels;
+};
+
+// Slots are packed in visit order: K, V, pre-MLP, post-MLP.
+kernel void ink_conv_rollback_batched(
+    device const uint* windows              [[buffer(0)]],
+    device uint* states                     [[buffer(1)]],
+    constant InkBatchedRollbackParams& p    [[buffer(2)]],
+    uint3 gid                               [[thread_position_in_grid]]
+) {
+    const uint slot = gid.y;
+    const uint channels = slot < 2 ? p.kv_channels : p.hidden_channels;
+    if (gid.x >= channels) return;
+    const uint prefix = gid.z * 2 * (p.kv_channels + p.hidden_channels)
+                      + min(slot, 2u) * p.kv_channels + (slot == 3 ? p.hidden_channels : 0);
+    const uint src = prefix * p.window_rows + p.keep_offset * channels + gid.x;
+    const uint dst = prefix * 3 + gid.x;
+    for (uint row = 0; row < 3; ++row)
+        states[dst + row * channels] = windows[src + row * channels];
+}
+
 // 7B. Sliding-Strip 4-Tap Short Conv (rows > 16, 2-bank race-free, float4 vectorized)
 //     Grid: (C/256, ceil(L/STRIP), 1), TG: (64, 1, 1) -> 4 channels/thread = 256 channels/TG!
 kernel void ink_short_conv_strip(

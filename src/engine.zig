@@ -106,9 +106,11 @@ pub const InkFusedQkvGemmParams = extern struct {
     _pad1: u32 = 0,
 };
 
-pub const InkConvRollbackParams = extern struct {
+const InkBatchedRollbackParams = extern struct {
     keep_offset: u32,
-    channels: u32,
+    window_rows: u32 = StateArena.max_verify_rows + 3,
+    kv_channels: u32 = Arch.dkv,
+    hidden_channels: u32 = Arch.hidden_size,
 };
 
 pub const InkQkvPrepParams = extern struct {
@@ -273,7 +275,7 @@ pub const Kernels = struct {
     short_conv: c_int,
     short_conv_f32: c_int,
     dynamic_conv: c_int,
-    conv_rollback: c_int,
+    conv_rollback_batched: c_int,
     qkv_prep: c_int,
     banded_attention: c_int,
     relattn_nax_bf16: c_int,
@@ -353,7 +355,7 @@ pub const Kernels = struct {
             .short_conv = try get(ctx, "ink_short_conv"),
             .short_conv_f32 = try get(ctx, "ink_short_conv_f32"),
             .dynamic_conv = try get(ctx, "ink_dynamic_conv"),
-            .conv_rollback = try get(ctx, "ink_conv_rollback"),
+            .conv_rollback_batched = try get(ctx, "ink_conv_rollback_batched"),
             .qkv_prep = try get(ctx, "ink_qkv_prep"),
             .banded_attention = try get(ctx, "ink_banded_attention"),
             .relattn_nax_bf16 = try get(ctx, "ink_relattn_nax_bf16"),
@@ -546,6 +548,27 @@ pub const StateArena = struct {
         };
     }
 
+    fn layoutConvBuffers(arena: *StateArena, cursor: *usize) void {
+        const conv_start = std.mem.alignForward(usize, cursor.*, 256);
+        cursor.* = conv_start;
+        for (0..2) |bank| {
+            for (0..Arch.num_visits) |v| {
+                arena.conv_states[bank][v][0] = bump(cursor, 3 * Arch.dkv * @sizeOf(f32));
+                arena.conv_states[bank][v][1] = bump(cursor, 3 * Arch.dkv * @sizeOf(f32));
+                arena.conv_states[bank][v][2] = bump(cursor, 3 * Arch.hidden_size * @sizeOf(f32));
+                arena.conv_states[bank][v][3] = bump(cursor, 3 * Arch.hidden_size * @sizeOf(f32));
+            }
+        }
+        arena.conv_states_all = .{ .offset = conv_start, .len = cursor.* - conv_start };
+
+        for (0..Arch.num_visits) |v| {
+            arena.verify_windows[v][0] = bump(cursor, (max_verify_rows + 3) * Arch.dkv * @sizeOf(f32));
+            arena.verify_windows[v][1] = bump(cursor, (max_verify_rows + 3) * Arch.dkv * @sizeOf(f32));
+            arena.verify_windows[v][2] = bump(cursor, (max_verify_rows + 3) * Arch.hidden_size * @sizeOf(f32));
+            arena.verify_windows[v][3] = bump(cursor, (max_verify_rows + 3) * Arch.hidden_size * @sizeOf(f32));
+        }
+    }
+
     pub fn init(ctx: *c.InkMetalCtx, max_context: u32, kv_mode: KvCacheMode, dw_opt: ?*const DSparkWeights) !StateArena {
         var arena: StateArena = undefined;
         arena.full_cap = @max(max_context, 64);
@@ -577,24 +600,7 @@ pub const StateArena = struct {
         arena.staged_k = bump(&cursor, staging_bytes);
         arena.staged_v = bump(&cursor, staging_bytes);
 
-        const conv_start = std.mem.alignForward(usize, cursor, 256);
-        cursor = conv_start;
-        for (0..2) |bank| {
-            for (0..Arch.num_visits) |v| {
-                arena.conv_states[bank][v][0] = bump(&cursor, 3 * Arch.dkv * @sizeOf(f32));
-                arena.conv_states[bank][v][1] = bump(&cursor, 3 * Arch.dkv * @sizeOf(f32));
-                arena.conv_states[bank][v][2] = bump(&cursor, 3 * Arch.hidden_size * @sizeOf(f32));
-                arena.conv_states[bank][v][3] = bump(&cursor, 3 * Arch.hidden_size * @sizeOf(f32));
-            }
-        }
-        arena.conv_states_all = .{ .offset = conv_start, .len = cursor - conv_start };
-
-        for (0..Arch.num_visits) |v| {
-            arena.verify_windows[v][0] = bump(&cursor, (max_verify_rows + 3) * Arch.dkv * @sizeOf(f32));
-            arena.verify_windows[v][1] = bump(&cursor, (max_verify_rows + 3) * Arch.dkv * @sizeOf(f32));
-            arena.verify_windows[v][2] = bump(&cursor, (max_verify_rows + 3) * Arch.hidden_size * @sizeOf(f32));
-            arena.verify_windows[v][3] = bump(&cursor, (max_verify_rows + 3) * Arch.hidden_size * @sizeOf(f32));
-        }
+        arena.layoutConvBuffers(&cursor);
 
         const H = Arch.hidden_size;
         arena.token_ids = bump(&cursor, max_batch * @sizeOf(i32));
@@ -818,6 +824,8 @@ pub const Engine = struct {
 
     seq_len: u32 = 0,
     conv_bank: u1 = 0,
+    // Zero means clean. A backbone flushes this offset before it can flip banks or reuse windows.
+    pending_keep_offset: u32 = 0,
     dspark_ctx_total: u32 = 0,
     pending_dspark_offset: usize = 0,
     pending_dspark_rows: u32 = 0,
@@ -867,6 +875,7 @@ pub const Engine = struct {
     pub fn resetState(self: *Engine) void {
         self.seq_len = 0;
         self.conv_bank = 0;
+        self.pending_keep_offset = 0;
         self.dspark_ctx_total = 0;
         self.pending_dspark_offset = 0;
         self.pending_dspark_rows = 0;
@@ -1349,6 +1358,12 @@ pub const Engine = struct {
     pub fn encodeBackboneForward(self: *Engine, rows: u32, opts: ForwardOptions) !void {
         if (rows == 0 or rows > StateArena.max_batch) return error.InvalidBatchSize;
         if (self.seq_len + rows > self.arena.full_cap) return error.ContextOverflow;
+
+        if (opts.need_logits and opts.all_rows_logits and rows > StateArena.max_logits_rows)
+            return error.TooManyLogitRows;
+
+        self.encodePendingRollback();
+        if (opts.capture_dspark) self.encodePendingCapture();
 
         const pos_before = self.seq_len;
         const H: u32 = Arch.hidden_size;
@@ -1878,7 +1893,6 @@ pub const Engine = struct {
         // 4. LM Head + Logit Softcap + GPU Argmax
         if (opts.need_logits) {
             const logit_rows: u32 = if (opts.all_rows_logits) rows else 1;
-            if (logit_rows > StateArena.max_logits_rows) return error.TooManyLogitRows;
             const h_src_off = if (opts.all_rows_logits)
                 self.arena.h_buf.offset
             else
@@ -1916,37 +1930,40 @@ pub const Engine = struct {
         return c.ink_metal_commit_wait(self.ctx);
     }
 
-    pub fn rollbackVerify(self: *Engine, accepted: u32, num_drafts: u32) f64 {
-        if (accepted >= num_drafts) return 0.0;
-        const rejected = num_drafts - accepted;
-        self.seq_len -= rejected;
+    fn deferRollback(self: *Engine, accepted: u32, num_drafts: u32) void {
+        if (accepted >= num_drafts) return;
+        self.seq_len -= num_drafts - accepted;
+        self.pending_keep_offset = accepted + 1;
+    }
 
-        const keep_offset: u32 = accepted + 1;
-        c.ink_metal_begin(self.ctx, 0);
-        const cur_bank: usize = self.conv_bank;
-        for (0..Arch.num_visits) |v| {
-            const chs = [4]u32{ Arch.dkv, Arch.dkv, Arch.hidden_size, Arch.hidden_size };
-            for (0..4) |slot| {
-                self.setABuf(self.arena.verify_windows[v][slot], 0);
-                self.setABuf(self.arena.conv_states[cur_bank][v][slot], 1);
-                const rp = InkConvRollbackParams{
-                    .keep_offset = keep_offset,
-                    .channels = chs[slot],
-                };
-                self.setBytes(InkConvRollbackParams, &rp, 2);
-                c.ink_metal_dispatch_threadgroups(
-                    self.ctx,
-                    self.kernels.conv_rollback,
-                    (chs[slot] + 255) / 256,
-                    1,
-                    1,
-                    256,
-                    1,
-                    1,
-                );
-            }
+    fn encodePendingRollback(self: *Engine) void {
+        if (self.pending_keep_offset == 0) return;
+        // StateArena.bump does not insert padding between these aligned channel rows.
+        comptime {
+            std.debug.assert(Arch.dkv * @sizeOf(f32) % 256 == 0);
+            std.debug.assert(Arch.hidden_size * @sizeOf(f32) % 256 == 0);
         }
+        self.setABuf(self.arena.verify_windows[0][0], 0);
+        self.setABuf(self.arena.conv_states[self.conv_bank][0][0], 1);
+        self.setBytes(InkBatchedRollbackParams, &.{ .keep_offset = self.pending_keep_offset }, 2);
+        c.ink_metal_dispatch_threadgroups(self.ctx, self.kernels.conv_rollback_batched, (@max(Arch.dkv, Arch.hidden_size) + 255) / 256, 4, Arch.num_visits, 256, 1, 1);
+        self.pending_keep_offset = 0;
+    }
+
+    pub fn rollbackVerify(self: *Engine, accepted: u32, num_drafts: u32) f64 {
+        self.deferRollback(accepted, num_drafts);
+        if (self.pending_keep_offset == 0) return 0;
+        c.ink_metal_begin(self.ctx, 0);
+        self.encodePendingRollback();
         return c.ink_metal_commit_wait(self.ctx);
+    }
+
+    fn finishPendingState(self: *Engine) void {
+        if (self.pending_keep_offset == 0 and self.pending_dspark_rows == 0) return;
+        c.ink_metal_begin(self.ctx, 0);
+        self.encodePendingRollback();
+        self.encodePendingCapture();
+        _ = c.ink_metal_commit_wait(self.ctx);
     }
 
     // ------------------------------------------------------------------------
@@ -2017,14 +2034,7 @@ pub const Engine = struct {
         self.dspark_ctx_total = base_pos + n_rows;
     }
 
-    pub fn encodeDSparkDraft(
-        self: *Engine,
-        depth: u32,
-        use_fast_q4_head: bool,
-    ) void {
-        const dw = &(self.weights.dspark orelse return);
-        const clamped_depth = @min(@max(depth, 1), @as(u32, Arch.dspark_max_drafts));
-
+    fn encodePendingCapture(self: *Engine) void {
         if (self.pending_dspark_rows > 0) {
             self.encodeDSparkContextAppend(
                 self.pending_dspark_offset,
@@ -2034,6 +2044,17 @@ pub const Engine = struct {
             );
             self.pending_dspark_rows = 0;
         }
+    }
+
+    pub fn encodeDSparkDraft(
+        self: *Engine,
+        depth: u32,
+        use_fast_q4_head: bool,
+    ) void {
+        const dw = &(self.weights.dspark orelse return);
+        const clamped_depth = @min(@max(depth, 1), @as(u32, Arch.dspark_max_drafts));
+
+        self.encodePendingCapture();
 
         const B: u32 = Arch.dspark_block_size; // 8
         const block_elems: u32 = B * Arch.hidden_size;
@@ -2325,14 +2346,14 @@ pub const Engine = struct {
         var drafts: [Arch.dspark_max_drafts]u32 = undefined;
         var verify_batch: [Arch.dspark_block_size]u32 = undefined;
 
+        errdefer self.finishPendingState();
         while (!stopped_by_eos and emitted < opts.max_new_tokens) {
             const remaining = opts.max_new_tokens - emitted;
             const req_depth: u32 = if (dspark_enabled) @min(controller.nextDepth(), remaining - 1) else 0;
 
             if (!dspark_enabled or req_depth == 0) {
-                const step_t0 = monotonicNs();
                 verify_batch[0] = cur_tok;
-                _ = try self.forwardStep(verify_batch[0..1], .{
+                const step_ms = try self.forwardStep(verify_batch[0..1], .{
                     .capture_dspark = dspark_enabled,
                     .need_logits = true,
                     .all_rows_logits = false,
@@ -2343,8 +2364,7 @@ pub const Engine = struct {
                     self.pending_dspark_pos = self.seq_len - 1;
                 }
                 const next_tok = self.arena.slice(u32, self.arena.out_tokens)[0];
-                const step_ms: f32 = @floatCast(@as(f64, @floatFromInt(monotonicNs() - step_t0)) / 1e6);
-                controller.recordCycle(0, 0, step_ms);
+                controller.recordCycle(0, 0, @floatCast(step_ms));
 
                 cur_tok = next_tok;
                 if (out_ids) |list| try list.append(self.allocator, cur_tok);
@@ -2361,7 +2381,6 @@ pub const Engine = struct {
                     break;
                 }
             } else {
-                const cycle_t0 = monotonicNs();
                 const verify_len: u32 = 1 + req_depth;
                 const pos_before_verify = self.seq_len;
 
@@ -2370,7 +2389,9 @@ pub const Engine = struct {
                 self.arena.sliceMut(u32, self.arena.dspark_anchor)[0] = cur_tok;
                 self.arena.sliceMut(i32, self.arena.token_ids)[0] = @intCast(cur_tok);
 
+                if (self.seq_len + verify_len > self.arena.full_cap) return error.ContextOverflow;
                 c.ink_metal_begin(self.ctx, 0);
+                self.encodePendingRollback();
                 self.encodeDSparkDraft(req_depth, use_fast_q4);
                 self.dispatchCopyU32(
                     self.arena.dspark_draft_tokens.offset,
@@ -2383,12 +2404,19 @@ pub const Engine = struct {
                     .all_rows_logits = true,
                     .save_verify_windows = true,
                 });
-                _ = c.ink_metal_commit_wait(self.ctx);
+                const cycle_ms = c.ink_metal_commit_wait(self.ctx);
 
                 const drafts_src = self.arena.slice(u32, self.arena.dspark_draft_tokens);
                 @memcpy(drafts[0..req_depth], drafts_src[0..req_depth]);
                 const target_out = self.arena.slice(u32, self.arena.out_tokens);
                 var accepted: u32 = 0;
+                // Publish only committed rows, including on EOS or a sink error.
+                defer {
+                    self.deferRollback(accepted, req_depth);
+                    self.pending_dspark_offset = self.arena.dspark_captures.offset;
+                    self.pending_dspark_rows = accepted + 1;
+                    self.pending_dspark_pos = pos_before_verify;
+                }
                 var hit_eos = false;
 
                 while (accepted < req_depth) {
@@ -2414,10 +2442,6 @@ pub const Engine = struct {
                     }
                 }
 
-                if (accepted < req_depth) {
-                    _ = self.rollbackVerify(accepted, req_depth);
-                }
-
                 if (!hit_eos and emitted < opts.max_new_tokens) {
                     const bonus_tok = target_out[accepted];
                     cur_tok = bonus_tok;
@@ -2432,12 +2456,7 @@ pub const Engine = struct {
                     }
                 }
 
-                self.pending_dspark_offset = self.arena.dspark_captures.offset;
-                self.pending_dspark_rows = accepted + 1;
-                self.pending_dspark_pos = pos_before_verify;
-
-                const cycle_ms: f32 = @floatCast(@as(f64, @floatFromInt(monotonicNs() - cycle_t0)) / 1e6);
-                controller.recordCycle(req_depth, accepted, cycle_ms);
+                controller.recordCycle(req_depth, accepted, @floatCast(cycle_ms));
 
                 if (hit_eos) {
                     stopped_by_eos = true;
@@ -2446,6 +2465,7 @@ pub const Engine = struct {
             }
         }
 
+        self.finishPendingState();
         const t_end = monotonicNs();
         const decode_ms = @as(f64, @floatFromInt(t_end - t_decode_start)) / 1e6;
         const decode_tokens = if (emitted > 1) (emitted - 1) else 0;
@@ -2802,4 +2822,84 @@ test "Engine schedule and KV byte calculations" {
 
     const per_tok_q4 = 8 * (2 * StateArena.kvBytesPerTokenPerTensor(.q4) + StateArena.kvScaleBytesPerTokenPerVisit(.q4));
     try std.testing.expectEqual(@as(usize, 9216), per_tok_q4);
+}
+
+test "batched Metal rollback restores every visit and slot for either bank and all keep offsets" {
+    var path_buf: [4096]u8 = undefined;
+    const path = try resolveMetallibPath(null, &path_buf);
+    const ctx = c.ink_metal_init(path.ptr) orelse return error.MetalInitFailed;
+    defer c.ink_metal_free(ctx);
+
+    var eng: Engine = undefined;
+    eng.ctx = ctx;
+    eng.kernels.conv_rollback_batched = c.ink_metal_get_kernel(ctx, "ink_conv_rollback_batched");
+    try std.testing.expect(eng.kernels.conv_rollback_batched >= 0);
+    var bytes: usize = 256;
+    eng.arena.layoutConvBuffers(&bytes);
+    const buf = c.ink_metal_alloc_shared(ctx, bytes) orelse return error.MetalStateAllocFailed;
+    defer c.ink_metal_buf_free(buf);
+    eng.arena.metal_buf = buf;
+    eng.arena.base_ptr = @ptrCast(c.ink_metal_buf_ptr(buf).?);
+
+    for (eng.arena.verify_windows) |slots| {
+        for (slots) |window| {
+            for (eng.arena.sliceMut(u32, window), 0..) |*word, i| {
+                word.* = @as(u32, @intCast(window.offset / 4 + i)) *% 0x9e3779b9;
+            }
+        }
+    }
+
+    for (0..2) |bank| {
+        eng.conv_bank = @intCast(bank);
+        for (0..8) |accepted| {
+            @memset(eng.arena.sliceMut(u32, eng.arena.conv_states_all), 0xdeadbeef);
+            eng.pending_keep_offset = @intCast(accepted + 1);
+            c.ink_metal_begin(ctx, 0);
+            eng.encodePendingRollback();
+            _ = c.ink_metal_commit_wait(ctx);
+            try std.testing.expectEqual(0, eng.pending_keep_offset);
+            for (eng.arena.verify_windows, 0..) |slots, v| {
+                for (slots, 0..) |window, slot| {
+                    const state = eng.arena.slice(u32, eng.arena.conv_states[bank][v][slot]);
+                    const start = (accepted + 1) * (state.len / 3);
+                    const expected = eng.arena.slice(u32, window)[start..][0..state.len];
+                    try std.testing.expectEqualSlices(u32, expected, state);
+                    const other = eng.arena.slice(u32, eng.arena.conv_states[bank ^ 1][v][slot]);
+                    for (other) |word| try std.testing.expectEqual(@as(u32, 0xdeadbeef), word);
+                }
+            }
+        }
+    }
+}
+
+test "consecutive adaptive plain steps append each DSpark capture before reuse" {
+    const env = struct {
+        extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+    };
+    const home = env.getenv("HOME") orelse return error.SkipZigTest;
+    var path: [4096]u8 = undefined;
+    const cache = try std.fmt.bufPrintSentinel(&path, "{s}/.omlx/models/Inkling-2-Mini-oQ4e-mtp/inkmax.weights", .{std.mem.span(home)}, 0);
+    if (!st_mod.fileExists(cache)) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    var eng = try Engine.init(allocator, std.fs.path.dirname(cache).?, .{ .max_context = 64, .max_draft_depth = 0 });
+    defer eng.deinit();
+    const prompt = [_]u32{101};
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(allocator);
+    _ = try eng.generateTokens(&prompt, .{ .max_new_tokens = 5, .stop_on_eos = false }, &ids, null, null);
+    try std.testing.expectEqual(5, eng.dspark_ctx_total);
+    try std.testing.expectEqual(0, eng.pending_dspark_rows);
+
+    // Replay the exact backbone inputs, appending each row immediately via prefill.
+    const inputs = prompt ++ [4]u32{ ids.items[0], ids.items[1], ids.items[2], ids.items[3] };
+    const ring_refs = eng.arena.dspark_k_ring ++ eng.arena.dspark_v_ring;
+    var generated: [ring_refs.len][inputs.len * Arch.dkv]u16 = undefined;
+    for (&generated, ring_refs) |*row, ref| {
+        @memcpy(row, eng.arena.slice(u16, ref)[0..row.len]);
+    }
+    _ = try eng.prefillChunked(&inputs, true, 1);
+    for (&generated, ring_refs) |*row, ref| {
+        try std.testing.expectEqualSlices(u16, row, eng.arena.slice(u16, ref)[0..row.len]);
+    }
 }
